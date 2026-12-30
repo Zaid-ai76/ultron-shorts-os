@@ -1,0 +1,461 @@
+import fs from "fs";
+import path from "path";
+import { getSupabaseServerClient } from "@/lib/supabase";
+
+export const REPO_ROOT = path.resolve(process.cwd(), "..");
+export const OUTPUT_DIR = path.join(REPO_ROOT, "output");
+export const CONFIG_PATH = path.join(REPO_ROOT, "channel_config.json");
+export const QUOTA_LOG_PATH = path.join(OUTPUT_DIR, "quota_log.json");
+export const ANALYTICS_PATH = path.join(OUTPUT_DIR, "analytics_snapshot.json");
+export const TRENDS_PATH = path.join(OUTPUT_DIR, "trends.json");
+export const AGENT_LOGS_PATH = path.join(OUTPUT_DIR, "agent_logs.json");
+
+export interface ChannelConfig {
+  mode: string;
+  channel_name: string;
+  channel_handle: string;
+  channel_id: string;
+  niche: string;
+  takes_per_short: number;
+  auto_publish: boolean;
+  default_privacy: string;
+  aspect_ratio: string;
+  max_duration_sec: number;
+  allow_trading: boolean;
+  allow_calls: boolean;
+  allow_calendar: boolean;
+}
+
+export interface TakeMeta {
+  take_number: number;
+  file: string;
+  style: string;
+  title: string;
+  description: string;
+  tags: string[];
+  hook: string;
+  narration: string;
+  pacing_note: string;
+  duration_sec: number;
+  word_count: number;
+  caption_cues: number;
+  tts_source: string;
+  media_source: string;
+  file_size_bytes: number;
+}
+
+export interface TakeScore {
+  take_file: string;
+  hook: number;
+  retention_pacing?: number;
+  twist_payoff?: number;
+  caption_readability: number;
+  visual_match?: number;
+  visual_story_clarity?: number;
+  originality_safety: number;
+  total_score: number;
+  critique: string;
+}
+
+export interface JudgeDecision {
+  run_id: string;
+  topic: string;
+  winner: string;
+  winner_file: string;
+  winner_score: number;
+  reason: string;
+  scores: TakeScore[];
+  judged_at: string;
+  model: string;
+}
+
+export interface PublishResult {
+  run_id: string;
+  channel_id: string;
+  video_id: string;
+  shorts_url: string;
+  studio_url: string;
+  title: string;
+  privacy_status: string;
+  uploaded_at: string;
+  published_live_at?: string | null;
+}
+
+export interface RunSummary {
+  run_id: string;
+  topic: string;
+  angle?: string;
+  status: string;
+  created_at?: string;
+  winner?: string;
+  available_videos: string[];
+  video_urls?: Record<string, string>;
+  meta: {
+    takes?: TakeMeta[];
+    youtube_video_id?: string;
+    privacy_status?: string;
+    visual_mode?: string;
+  } | null;
+  decision: JudgeDecision | null;
+  publish_result: PublishResult | null;
+}
+
+export interface QuotaLog {
+  daily_limit: number;
+  today_key: string;
+  today_units_used: number;
+  today_uploads: number;
+  recent_events: Array<{
+    timestamp: string;
+    action: string;
+    units: number;
+    uploads: number;
+    run_id?: string | null;
+  }>;
+}
+
+export interface TrendItem {
+  trend_key?: string;
+  title: string;
+  source: string;
+  url?: string;
+  score: number;
+  captured_at?: string;
+}
+
+export interface AgentLogEntry {
+  id?: number;
+  timestamp: string;
+  agent: string;
+  status: string;
+  message: string;
+  run_id?: string | null;
+}
+
+export interface AnalyticsSnapshot {
+  captured_at: string;
+  channel_stats: {
+    subscribers: number;
+    total_views: number;
+    video_count: number;
+  };
+  recent_shorts: Array<{
+    video_id: string;
+    title: string;
+    published_at: string;
+    privacy_status: string;
+    views: number;
+    likes: number;
+    comments: number;
+    shorts_url: string;
+  }>;
+  comments_for_review: Array<{
+    comment_id: string;
+    video_title: string;
+    author: string;
+    text: string;
+    like_count: number;
+    draft_reply: string;
+    approval_status: string;
+  }>;
+}
+
+const ALLOWED_VIDEOS = new Set([
+  "take_1.mp4",
+  "take_2.mp4",
+  "take_3.mp4",
+  "best_take.mp4",
+]);
+
+function readJson<T>(filePath: string): T | null {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    return JSON.parse(fs.readFileSync(filePath, "utf-8")) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function isValidRunId(runId: string): boolean {
+  return /^run_[a-zA-Z0-9_-]+$/.test(runId);
+}
+
+export function isValidVideoName(filename: string): boolean {
+  return ALLOWED_VIDEOS.has(filename);
+}
+
+export function isGitHubDispatchConfigured(): boolean {
+  return Boolean(
+    process.env.GITHUB_TOKEN?.trim() &&
+      process.env.GITHUB_OWNER?.trim() &&
+      process.env.GITHUB_REPO?.trim()
+  );
+}
+
+export async function dispatchGitHubWorkflow(inputs: {
+  mode: "dry-run" | "run-once" | "publish-live" | "analyze";
+  topic?: string;
+  run_id?: string;
+}): Promise<{ ok: boolean; status: number; message: string }> {
+  const token = process.env.GITHUB_TOKEN?.trim();
+  const owner = process.env.GITHUB_OWNER?.trim();
+  const repo = process.env.GITHUB_REPO?.trim();
+  const workflowFile =
+    process.env.GITHUB_WORKFLOW_FILE?.trim() || "ultron-shorts.yml";
+  const ref = process.env.GITHUB_REF?.trim() || "main";
+
+  if (!token || !owner || !repo) {
+    return {
+      ok: false,
+      status: 500,
+      message: "GitHub dispatch env vars missing (GITHUB_TOKEN, GITHUB_OWNER, GITHUB_REPO).",
+    };
+  }
+
+  const endpoint = `https://api.github.com/repos/${owner}/${repo}/actions/workflows/${workflowFile}/dispatches`;
+  const resp = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      ref,
+      inputs: {
+        mode: inputs.mode,
+        topic: inputs.topic ?? "",
+        run_id: inputs.run_id ?? "",
+      },
+    }),
+  });
+
+  if (resp.status === 204 || resp.ok) {
+    return {
+      ok: true,
+      status: resp.status,
+      message: `Dispatched GitHub Actions workflow (${workflowFile}) with mode=${inputs.mode}.`,
+    };
+  }
+  const text = await resp.text();
+  return {
+    ok: false,
+    status: resp.status,
+    message: `GitHub Actions dispatch failed (${resp.status}): ${text.slice(0, 300)}`,
+  };
+}
+
+export function getChannelConfig(): ChannelConfig {
+  return (
+    readJson<ChannelConfig>(CONFIG_PATH) ?? {
+      mode: "youtube_shorts_only",
+      channel_name: "CLIPS OF STORY",
+      channel_handle: "@STORYMASTERZAID",
+      channel_id: "UCn2_fCacaM4v8gK5wHChBQQ",
+      niche: "storytelling_and_clips",
+      takes_per_short: 3,
+      auto_publish: false,
+      default_privacy: "private",
+      aspect_ratio: "1080x1920",
+      max_duration_sec: 60,
+      allow_trading: false,
+      allow_calls: false,
+      allow_calendar: false,
+    }
+  );
+}
+
+export function getQuotaSummaryLocal(): QuotaLog {
+  const todayKey = new Date().toISOString().slice(0, 10);
+  const raw = readJson<{
+    daily_limit?: number;
+    days?: Record<
+      string,
+      {
+        units_used?: number;
+        uploads?: number;
+        events?: QuotaLog["recent_events"];
+      }
+    >;
+  }>(QUOTA_LOG_PATH);
+
+  const day = raw?.days?.[todayKey];
+  return {
+    daily_limit: raw?.daily_limit ?? 10000,
+    today_key: todayKey,
+    today_units_used: day?.units_used ?? 0,
+    today_uploads: day?.uploads ?? 0,
+    recent_events: (day?.events ?? []).slice(-10).reverse(),
+  };
+}
+
+export function listRunsLocal(): RunSummary[] {
+  if (!fs.existsSync(OUTPUT_DIR)) return [];
+  const entries = fs
+    .readdirSync(OUTPUT_DIR, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && isValidRunId(d.name))
+    .map((d) => d.name)
+    .sort((a, b) => b.localeCompare(a));
+
+  return entries.map((runId) => {
+    const dir = path.join(OUTPUT_DIR, runId);
+    const meta = readJson<
+      RunSummary["meta"] & {
+        topic?: string;
+        angle?: string;
+        status?: string;
+        created_at?: string;
+        winner?: string;
+      }
+    >(path.join(dir, "run_meta.json"));
+    const decision = readJson<JudgeDecision>(path.join(dir, "decision.json"));
+    const publishResult = readJson<PublishResult>(
+      path.join(dir, "publish_result.json")
+    );
+    const availableVideos = Array.from(ALLOWED_VIDEOS).filter((name) =>
+      fs.existsSync(path.join(dir, name))
+    );
+
+    return {
+      run_id: runId,
+      topic: meta?.topic ?? decision?.topic ?? runId,
+      angle: meta?.angle,
+      status: publishResult
+        ? `published_${publishResult.privacy_status}`
+        : decision
+          ? "judged"
+          : meta?.status ?? "unknown",
+      created_at: meta?.created_at ?? decision?.judged_at,
+      winner: decision?.winner ?? meta?.winner,
+      available_videos: availableVideos,
+      meta: meta ?? null,
+      decision,
+      publish_result: publishResult,
+    };
+  });
+}
+
+export function getTrendsLocal(): TrendItem[] {
+  const raw = readJson<{ candidates?: TrendItem[] }>(TRENDS_PATH);
+  return (raw?.candidates ?? []).slice(0, 15);
+}
+
+export function getAgentLogsLocal(): AgentLogEntry[] {
+  const raw = readJson<{ events?: AgentLogEntry[] } | AgentLogEntry[]>(AGENT_LOGS_PATH);
+  const events = Array.isArray(raw) ? raw : raw?.events ?? [];
+  return events.slice(-40).reverse();
+}
+
+export function getAnalyticsSnapshotLocal(): AnalyticsSnapshot | null {
+  return readJson<AnalyticsSnapshot>(ANALYTICS_PATH);
+}
+
+export async function getOverviewData() {
+  const channel = getChannelConfig();
+  const sb = getSupabaseServerClient();
+  const todayKey = new Date().toISOString().slice(0, 10);
+
+  if (!sb) {
+    return {
+      source: "local" as const,
+      channel,
+      quota: getQuotaSummaryLocal(),
+      runs: listRunsLocal(),
+      trends: getTrendsLocal(),
+      agentLogs: getAgentLogsLocal(),
+      analytics: getAnalyticsSnapshotLocal(),
+      dispatchMode: isGitHubDispatchConfigured() ? "github_actions" : "local_python",
+      authRequired: Boolean(process.env.DASHBOARD_API_TOKEN?.trim()),
+    };
+  }
+
+  try {
+    const [runsRes, trendsRes, logsRes, quotaRes] = await Promise.all([
+      sb.from("runs").select("*").order("created_at", { ascending: false }).limit(25),
+      sb.from("trends").select("*").order("score", { ascending: false }).limit(15),
+      sb.from("agent_logs").select("*").order("created_at", { ascending: false }).limit(40),
+      sb.from("quota_snapshots").select("*").eq("day_key", todayKey).maybeSingle(),
+    ]);
+
+    const runs: RunSummary[] = (runsRes.data ?? []).map((row) => {
+      const videoUrls = (row.video_urls as Record<string, string>) ?? {};
+      return {
+        run_id: row.run_id,
+        topic: row.topic,
+        angle: row.angle ?? undefined,
+        status: row.status,
+        created_at: row.created_at ?? undefined,
+        winner: row.winner ?? undefined,
+        available_videos: Object.keys(videoUrls).filter((k) => ALLOWED_VIDEOS.has(k)),
+        video_urls: videoUrls,
+        meta: (row.meta as RunSummary["meta"]) ?? null,
+        decision: (row.decision as JudgeDecision) ?? null,
+        publish_result: (row.publish_result as PublishResult) ?? null,
+      };
+    });
+
+    const trends: TrendItem[] = (trendsRes.data ?? []).map((t) => ({
+      trend_key: t.trend_key,
+      title: t.title,
+      source: t.source,
+      url: t.url ?? "",
+      score: Number(t.score ?? 0),
+      captured_at: t.captured_at,
+    }));
+
+    const agentLogs: AgentLogEntry[] = (logsRes.data ?? []).map((l) => ({
+      id: l.id,
+      timestamp: l.created_at,
+      agent: l.agent,
+      status: l.status,
+      message: l.message,
+      run_id: l.run_id,
+    }));
+
+    const qRow = quotaRes.data;
+    const quota: QuotaLog = qRow
+      ? {
+          daily_limit: Number(qRow.daily_limit ?? 10000),
+          today_key: qRow.day_key,
+          today_units_used: Number(qRow.units_used ?? 0),
+          today_uploads: Number(qRow.uploads ?? 0),
+          recent_events: Array.isArray(qRow.events) ? qRow.events.slice(-10).reverse() : [],
+        }
+      : getQuotaSummaryLocal();
+
+    return {
+      source: "supabase" as const,
+      channel,
+      quota,
+      runs: runs.length > 0 ? runs : listRunsLocal(),
+      trends: trends.length > 0 ? trends : getTrendsLocal(),
+      agentLogs: agentLogs.length > 0 ? agentLogs : getAgentLogsLocal(),
+      analytics: (qRow?.analytics as AnalyticsSnapshot | null) ?? getAnalyticsSnapshotLocal(),
+      dispatchMode: isGitHubDispatchConfigured() ? "github_actions" : "local_python",
+      authRequired: Boolean(process.env.DASHBOARD_API_TOKEN?.trim()),
+    };
+  } catch {
+    return {
+      source: "local" as const,
+      channel,
+      quota: getQuotaSummaryLocal(),
+      runs: listRunsLocal(),
+      trends: getTrendsLocal(),
+      agentLogs: getAgentLogsLocal(),
+      analytics: getAnalyticsSnapshotLocal(),
+      dispatchMode: isGitHubDispatchConfigured() ? "github_actions" : "local_python",
+      authRequired: Boolean(process.env.DASHBOARD_API_TOKEN?.trim()),
+    };
+  }
+}
+
+export function checkDashboardAuth(req: Request): boolean {
+  const required = process.env.DASHBOARD_API_TOKEN?.trim();
+  if (!required) return true;
+  const provided =
+    req.headers.get("x-dashboard-token") ??
+    req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ??
+    "";
+  return provided === required;
+}

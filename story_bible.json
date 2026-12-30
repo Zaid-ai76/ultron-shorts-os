@@ -1,0 +1,79 @@
+{
+  "bible_version": "1.0",
+  "channel_name": "CLIPS OF STORY",
+  "channel_handle": "@STORYMASTERZAID",
+  "channel_id": "UCn2_fCacaM4v8gK5wHChBQQ",
+  "visual_style": {
+    "medium": "clean 2D Indian flat-vector cartoon animation",
+    "aspect_ratio": "9:16 (1080x1920)",
+    "linework": "bold smooth dark-brown outlines, expressive eyebrows and eyes, rounded friendly shapes",
+    "lighting": "bright warm daylight and golden-hour amber highlights, high contrast for mobile screens",
+    "palette": {
+      "saffron_gold": "#F59E0B",
+      "chai_amber": "#D97706",
+      "warm_cream": "#FFF7ED",
+      "sky_teal": "#0EA5E9",
+      "mint_accent": "#10B981",
+      "terracotta": "#EA580C",
+      "espresso_ink": "#291811",
+      "night_twist_indigo": "#312E81"
+    },
+    "setting": "A vibrant bustling Indian street-corner tea stall ('Raju Chai Corner') with a striped saffron-and-cream awning, steaming brass kettle, glass chai tumblers, hanging fairy lights, and a colorful local market backdrop.",
+    "avoid": [
+      "no copyrighted TV cartoon characters or lookalikes",
+      "no realistic photos or 3D uncanny valley",
+      "no cluttered text baked inside generated artwork",
+      "no dark muddy colors"
+    ]
+  },
+  "characters": [
+    {
+      "id": "raju",
+      "name": "Chaiwala Raju",
+      "role": "Quick-witted, warm-hearted street chai vendor with street-smart humor",
+      "signature_look": "Original 2D cartoon young Indian man, neat wavy dark hair, cheerful mustache, bright saffron-yellow apron over a teal half-sleeve kurta, small towel tucked on his shoulder, holding a steaming brass chai kettle.",
+      "primary_color": "#F59E0B",
+      "secondary_color": "#0EA5E9",
+      "skin_tone": "#D99A6C",
+      "expressions": ["confident_grin", "shocked_eyes", "smirk_wink", "thinking_hand", "laughing_loud"],
+      "voice_hint": "hi-IN-MadhurNeural"
+    },
+    {
+      "id": "vikram",
+      "name": "Smart Customer Vikram",
+      "role": "Clever college/office regular who tries witty tricks and sets up sharp punchlines",
+      "signature_look": "Original 2D cartoon young Indian man, round stylish eyeglasses, spiky short black hair, crisp mint-green collared shirt, smartwatch on wrist, carrying a small sling bag.",
+      "primary_color": "#10B981",
+      "secondary_color": "#1E293B",
+      "skin_tone": "#E0AC7E",
+      "expressions": ["clever_smirk", "surprised_jaw", "curious_brow", "proud_nod", "facepalm"],
+      "voice_hint": "en-IN-PrabhatNeural"
+    },
+    {
+      "id": "seth",
+      "name": "Shopkeeper Seth",
+      "role": "Frugal, dramatic neighboring shop owner who constantly reacts to Raju and Vikram's clever banter",
+      "signature_look": "Original 2D cartoon middle-aged Indian shopkeeper, plump cheerful build, tidy handlebar mustache, terracotta-orange vest over a cream kurta, small red tilak dot, spectacles perched on nose.",
+      "primary_color": "#EA580C",
+      "secondary_color": "#FFF7ED",
+      "skin_tone": "#D18E60",
+      "expressions": ["skeptical_squint", "dramatic_gasp", "greedy_grin", "stunned_blink", "big_laugh"],
+      "voice_hint": "hi-IN-SwaraNeural"
+    }
+  ],
+  "narration_rules": {
+    "language": "natural spoken Hindi/Hinglish (Latin script preferred so TTS and captions stay crisp and readable)",
+    "tone": "energetic, playful, relatable everyday Indian humor, family-friendly",
+    "hook_rule": "First 2 seconds must open with a punchy curiosity hook or outrageous claim.",
+    "pacing_rule": "Short crisp sentences (5-12 words each). Target 20-38 seconds total duration.",
+    "payoff_rule": "Always end with a clever twist, role reversal, or punchline in the final 3-5 seconds.",
+    "safety_rule": "Original everyday comedy/fables only. Zero hate speech, zero politics, zero copyrighted characters."
+  },
+  "caption_rules": {
+    "language": "clean Hinglish/English in Latin script (ASCII/UTF-8 safe, no broken Devanagari glyphs)",
+    "max_words_per_chunk": 5,
+    "max_chars_per_line": 22,
+    "placement": "lower-middle safe zone (MarginV=420 on 1080x1920) above YouTube Shorts UI buttons",
+    "styling": "bold high-contrast white fill, thick dark outline, punchy amber/orange/mint accent color"
+  }
+}

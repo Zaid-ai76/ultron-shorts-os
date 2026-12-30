@@ -1,0 +1,15 @@
+{
+  "mode": "youtube_shorts_only",
+  "channel_name": "CLIPS OF STORY",
+  "channel_handle": "@STORYMASTERZAID",
+  "channel_id": "UCn2_fCacaM4v8gK5wHChBQQ",
+  "niche": "storytelling_and_clips",
+  "takes_per_short": 3,
+  "auto_publish": false,
+  "default_privacy": "private",
+  "aspect_ratio": "1080x1920",
+  "max_duration_sec": 60,
+  "allow_trading": false,
+  "allow_calls": false,
+  "allow_calendar": false
+}

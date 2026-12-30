@@ -1,0 +1,25 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+*.token*
+*client_secret*.json
+
+# Generated Shorts runs, cache, and logs
+output/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Next.js dashboard
+dashboard/node_modules/
+dashboard/.next/
+dashboard/out/
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db

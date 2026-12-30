@@ -1,0 +1,314 @@
+"""Shared configuration, environment checks, YouTube OAuth, and quota logging."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, TypeVar
+
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+CONFIG_PATH = ROOT_DIR / "channel_config.json"
+STORY_BIBLE_PATH = ROOT_DIR / "story_bible.json"
+OUTPUT_DIR = ROOT_DIR / "output"
+CACHE_DIR = OUTPUT_DIR / "_cache"
+QUOTA_LOG_PATH = OUTPUT_DIR / "quota_log.json"
+ANALYTICS_SNAPSHOT_PATH = OUTPUT_DIR / "analytics_snapshot.json"
+AGENT_LOGS_PATH = OUTPUT_DIR / "agent_logs.json"
+TRENDS_PATH = OUTPUT_DIR / "trends.json"
+
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DAILY_YOUTUBE_QUOTA_LIMIT = 10_000
+
+T = TypeVar("T")
+
+load_dotenv(ROOT_DIR / ".env")
+
+
+class ChannelConfig(BaseModel):
+    """Strictly typed YouTube Shorts channel configuration."""
+
+    mode: str = "youtube_shorts_only"
+    channel_name: str
+    channel_handle: str
+    channel_id: str
+    niche: str = "storytelling_and_clips"
+    takes_per_short: int = Field(default=3, ge=1, le=5)
+    auto_publish: bool = False
+    default_privacy: str = "private"
+    aspect_ratio: str = "1080x1920"
+    max_duration_sec: int = Field(default=60, ge=10, le=180)
+    allow_trading: bool = False
+    allow_calls: bool = False
+    allow_calendar: bool = False
+
+    def parse_resolution(self) -> tuple[int, int]:
+        parts = self.aspect_ratio.lower().split("x")
+        if len(parts) != 2:
+            raise ValueError(f"Invalid aspect_ratio '{self.aspect_ratio}'. Expected WxH (e.g., 1080x1920).")
+        return int(parts[0]), int(parts[1])
+
+
+def load_channel_config(path: Path = CONFIG_PATH) -> ChannelConfig:
+    """Load and validate channel_config.json, enforcing Shorts-only mode."""
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Missing channel config at {path}. Expected channel_config.json in repo root."
+        )
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    cfg = ChannelConfig.model_validate(raw)
+    if cfg.mode != "youtube_shorts_only":
+        raise ValueError(f"Unsupported mode '{cfg.mode}'. Only 'youtube_shorts_only' is allowed.")
+    if cfg.allow_trading or cfg.allow_calls or cfg.allow_calendar:
+        raise ValueError("Trading, phone calls, and calendar are strictly disabled in ultron-shorts-os.")
+    return cfg
+
+
+def require_ffmpeg() -> str:
+    """Verify ffmpeg is available on PATH and return its executable path."""
+    ffmpeg_path = shutil.which("ffmpeg")
+    if not ffmpeg_path:
+        raise RuntimeError(
+            "ffmpeg is not installed or not on PATH. "
+            "Install it (e.g., `winget install Gyan.FFmpeg` on Windows, "
+            "`brew install ffmpeg` on macOS, or `sudo apt-get install -y ffmpeg` on Ubuntu)."
+        )
+    return ffmpeg_path
+
+
+def require_ffprobe() -> str | None:
+    """Return ffprobe executable path if available."""
+    return shutil.which("ffprobe")
+
+
+def require_env(name: str, hint: str = "") -> str:
+    """Fetch a required environment variable with a clear error message if missing."""
+    value = os.getenv(name, "").strip()
+    if not value:
+        extra = f" {hint}" if hint else ""
+        raise RuntimeError(f"Missing required environment variable `{name}` in .env or environment.{extra}")
+    return value
+
+
+def get_gemini_client() -> Any:
+    """Create a Google GenAI client using GEMINI_API_KEY."""
+    api_key = require_env(
+        "GEMINI_API_KEY",
+        "Get a key from Google AI Studio and add GEMINI_API_KEY=... to your .env file.",
+    )
+    from google import genai
+
+    return genai.Client(api_key=api_key)
+
+
+def get_gemini_model() -> str:
+    """Return configured Gemini model, defaulting to yt-shorts-studio convention."""
+    return os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+
+
+def is_retryable_gemini_error(exc: Exception) -> bool:
+    """Return True for transient Gemini 429/503/rate-limit/unavailable errors."""
+    msg = str(exc).upper()
+    tokens = ("429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED", "RATE LIMIT", "OVERLOADED", "TIMEOUT")
+    return any(tok in msg for tok in tokens)
+
+
+def call_with_retry(
+    fn: Callable[[], T],
+    label: str = "operation",
+    max_attempts: int = 3,
+    base_delay: float = 1.5,
+    retryable: Callable[[Exception], bool] | None = None,
+) -> T:
+    """Run a callable with bounded exponential backoff (default 3 tries)."""
+    last_exc: Exception | None = None
+    for attempt in range(1, max(1, max_attempts) + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            last_exc = exc
+            should_retry = retryable(exc) if retryable else True
+            if attempt >= max_attempts or not should_retry:
+                raise
+            delay = round(base_delay * (2 ** (attempt - 1)), 2)
+            print(f"[retry] {label} failed (attempt {attempt}/{max_attempts}): {exc} -> retrying in {delay}s")
+            time.sleep(delay)
+    raise last_exc if last_exc else RuntimeError(f"{label} failed without exception")
+
+
+def gemini_generate_content(prompt: str, model: str | None = None) -> str:
+    """Call Gemini generate_content with bounded 3-attempt retry/backoff on 429/503 errors."""
+    client = get_gemini_client()
+    target_model = model or get_gemini_model()
+
+    def _call() -> str:
+        response = client.models.generate_content(model=target_model, contents=prompt)
+        raw_text = getattr(response, "text", "") or ""
+        if not raw_text.strip():
+            raise RuntimeError(f"Gemini model '{target_model}' returned an empty response.")
+        return raw_text
+
+    return call_with_retry(
+        _call,
+        label=f"gemini:{target_model}",
+        max_attempts=3,
+        base_delay=2.0,
+        retryable=is_retryable_gemini_error,
+    )
+
+
+def get_supabase_config() -> tuple[str, str] | None:
+    """Return (SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY) if both are configured."""
+    url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    if url and key:
+        return url, key
+    return None
+
+
+def get_visual_mode() -> str:
+    """Return visual mode, defaulting to 'animated_story' (no stock-video keys required)."""
+    mode = os.getenv("VISUAL_MODE", "animated_story").strip().lower()
+    return mode if mode in {"animated_story", "stock"} else "animated_story"
+
+
+def load_story_bible(path: Path = STORY_BIBLE_PATH) -> dict[str, Any]:
+    """Load story_bible.json for recurring 2D cartoon characters, palette, and caption rules."""
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Missing story bible at {path}. Expected story_bible.json in repo root."
+        )
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def build_youtube_service() -> Any:
+    """Build an authenticated YouTube Data API v3 client using OAuth refresh token."""
+    client_id = require_env("YOUTUBE_CLIENT_ID", "Set your Google OAuth Desktop client ID.")
+    client_secret = require_env("YOUTUBE_CLIENT_SECRET", "Set your Google OAuth Desktop client secret.")
+    refresh_token = require_env(
+        "YOUTUBE_REFRESH_TOKEN",
+        "Run your OAuth refresh-token flow for the channel owner account and set YOUTUBE_REFRESH_TOKEN.",
+    )
+
+    import requests
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+
+    token_uri = "https://oauth2.googleapis.com/token"
+    resp = requests.post(
+        token_uri,
+        data={
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        },
+        timeout=20,
+    )
+    try:
+        token_data = resp.json()
+    except Exception:
+        token_data = {}
+
+    if not resp.ok or "access_token" not in token_data:
+        err_detail = token_data or resp.text
+        raise RuntimeError(f"YouTube OAuth token refresh failed ({resp.status_code}): {err_detail}")
+
+    granted_scope = token_data.get("scope", "")
+    print(f"[oauth] Refreshed YouTube access token. Granted scope: {granted_scope!r}")
+
+    # Pass scopes=None so Credentials uses the refresh token's originally granted scopes.
+    creds = Credentials(
+        token=token_data["access_token"],
+        refresh_token=refresh_token,
+        token_uri=token_uri,
+        client_id=client_id,
+        client_secret=client_secret,
+        scopes=None,
+    )
+    return build("youtube", "v3", credentials=creds, cache_discovery=False)
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def today_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def generate_run_id() -> str:
+    return datetime.now(timezone.utc).strftime("run_%Y%m%d_%H%M%S")
+
+
+def load_quota_log() -> dict[str, Any]:
+    """Load daily YouTube API quota log."""
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    if not QUOTA_LOG_PATH.exists():
+        return {"daily_limit": DAILY_YOUTUBE_QUOTA_LIMIT, "days": {}}
+    try:
+        return json.loads(QUOTA_LOG_PATH.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return {"daily_limit": DAILY_YOUTUBE_QUOTA_LIMIT, "days": {}}
+
+
+def record_quota_usage(
+    action: str,
+    units: int,
+    uploads: int = 0,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """Append an API usage event to output/quota_log.json."""
+    log = load_quota_log()
+    day = today_utc()
+    days = log.setdefault("days", {})
+    entry = days.setdefault(
+        day,
+        {"units_used": 0, "uploads": 0, "events": []},
+    )
+    entry["units_used"] = int(entry.get("units_used", 0)) + units
+    entry["uploads"] = int(entry.get("uploads", 0)) + uploads
+    entry.setdefault("events", []).append(
+        {
+            "timestamp": utc_now_iso(),
+            "action": action,
+            "units": units,
+            "uploads": uploads,
+            "run_id": run_id,
+        }
+    )
+    log["daily_limit"] = DAILY_YOUTUBE_QUOTA_LIMIT
+    log["updated_at"] = utc_now_iso()
+    QUOTA_LOG_PATH.write_text(json.dumps(log, indent=2), encoding="utf-8")
+    return log
+
+
+def get_latest_run_dir() -> Path | None:
+    """Return the most recently created run_<timestamp> directory under output/."""
+    if not OUTPUT_DIR.exists():
+        return None
+    runs = sorted(
+        [p for p in OUTPUT_DIR.iterdir() if p.is_dir() and p.name.startswith("run_")],
+        key=lambda p: p.name,
+        reverse=True,
+    )
+    return runs[0] if runs else None
+
+
+def strip_json_fences(text: str) -> str:
+    """Strip markdown ```json ... ``` fences from LLM output."""
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+    return cleaned
