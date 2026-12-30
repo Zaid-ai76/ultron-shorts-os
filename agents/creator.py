@@ -53,11 +53,11 @@ TAKE_STYLES = [
     ),
     (
         "story_arc_build",
-        "Vibrant chai-corner storytelling arc across 10-14 scenes, rich banter between Raju/Vikram/Seth, emotional payoff.",
+        "Vibrant 10-14 scene storytelling arc fitting the chosen format_mode, sharp banter/tension, memorable payoff.",
     ),
     (
-        "twist_and_payoff",
-        "Outrageous opening claim, clever double-bluff at ~45s, shocking role-reversal punchline that loops back to scene 1.",
+        "wildcard_experimental",
+        "EXPERIMENTAL WILDCARD: Break the usual pattern! Try reverse-chronology, POV flip, rapid debate twist, or unexpected tone shift.",
     ),
 ]
 
@@ -117,12 +117,16 @@ def _pick_story_package(
         for idx, (style_id, desc) in enumerate(TAKE_STYLES[: cfg.takes_per_short])
     )
     resolved_topic = (topic or "").strip() or str((brief or {}).get("topic", "")).strip()
+    format_mode = str((brief or {}).get("format_mode") or "twist_micro_drama").strip()
+    format_info = story_bible.get("formats", {}).get(format_mode, {})
+    format_label = format_info.get("label", format_mode)
+    format_desc = format_info.get("description", "Engaging original 2D animated Hindi/Hinglish Short.")
     topic_instruction = (
         f'Build all 3 takes around this exact topic/premise: "{resolved_topic}".'
         if resolved_topic
         else (
-            f"Auto-pick a hilarious, relatable, original Indian street-corner comedy story premise "
-            f"for {cfg.channel_name} ({cfg.channel_handle}) starring Raju, Vikram, and Seth."
+            f"Auto-pick a hilarious, relatable, original story premise "
+            f"for {cfg.channel_name} ({cfg.channel_handle}) in format `{format_mode}`."
         )
     )
     lessons_block = (
@@ -132,9 +136,10 @@ def _pick_story_package(
     )
 
     prompt = f"""You are the head cartoon writer for YouTube Shorts channel "{cfg.channel_name}" ({cfg.channel_handle}).
+FORMAT MODE: `{format_mode}` ({format_label}) — {format_desc}
 {topic_instruction}
 
-RECURRING ORIGINAL 2D CHARACTERS (use ONLY these 3, never copyrighted TV clones):
+CHARACTERS (use Raju/Vikram/Seth naturally when fitting the format; for non-chai formats, treat them as versatile recurring actors or narrators — do NOT force a tea stall setting if format is NOT `raju_chai_corner`):
 {chars_summary}
 {lessons_block}
 
@@ -539,6 +544,83 @@ def _draw_expression_and_accents(
         draw.polygon([(sx, sy - 34), (sx + 10, sy - 10), (sx + 34, sy), (sx + 10, sy + 10), (sx, sy + 34), (sx - 10, sy + 10), (sx - 34, sy), (sx - 10, sy - 10)], fill=(254, 240, 138), outline=ink)
 
 
+def _draw_non_chai_background(
+    draw: ImageDraw.ImageDraw,
+    width: int,
+    height: int,
+    scene_num: int,
+    is_punchline: bool,
+    format_mode: str,
+    palette: dict[str, str],
+) -> None:
+    """Render clean 2D format-specific backdrops WITHOUT tea-stall awning or kettle."""
+    ink = _hex_to_rgb(palette.get("espresso_ink", "#291811"))
+    cream = _hex_to_rgb(palette.get("warm_cream", "#FFF7ED"))
+    saffron = _hex_to_rgb(palette.get("saffron_gold", "#F59E0B"))
+    terracotta = _hex_to_rgb(palette.get("terracotta", "#EA580C"))
+    night = _hex_to_rgb(palette.get("night_twist_indigo", "#312E81"))
+    sky_teal = _hex_to_rgb(palette.get("sky_teal", "#0EA5E9"))
+    mint = _hex_to_rgb(palette.get("mint_accent", "#10B981"))
+
+    if format_mode == "myth_vs_reality":
+        # Crisp split crimson vs emerald myth-busting backdrop
+        top_c = (153, 27, 27) if scene_num % 2 == 1 else (6, 95, 70)
+        bot_c = (30, 41, 59) if not is_punchline else (15, 23, 42)
+        for y in range(0, height, 2):
+            draw.rectangle([0, y, width, y + 2], fill=_blend(top_c, bot_c, y / max(1, height - 1)))
+        split_col = mint if scene_num % 2 == 0 else (239, 68, 68)
+        draw.polygon([(width, 0), (width, 620), (0, 880), (0, 0)], fill=_blend(top_c, split_col, 0.28))
+        draw.rectangle([0, 0, width, 150], fill=(15, 23, 42))
+        label = "MYTH" if scene_num % 2 == 1 else "REALITY"
+        draw.text((width // 2, 75), f"{label} CHECK", font=_load_font(48, bold=True), fill=cream, anchor="mm")
+    elif format_mode == "street_debate":
+        # Energetic diagonal VS arena backdrop
+        left_c = (29, 78, 216) if not is_punchline else night
+        right_c = terracotta if scene_num % 2 == 1 else saffron
+        draw.rectangle([0, 0, width, height], fill=left_c)
+        draw.polygon([(width // 2 - 120, 0), (width, 0), (width, height), (width // 2 + 120, height)], fill=right_c)
+        draw.line([(width // 2 - 120, 0), (width // 2 + 120, height)], fill=cream, width=14)
+        draw.rectangle([0, 0, width, 148], fill=(15, 23, 42))
+        draw.text((width // 2, 74), "SIDE A   VS   SIDE B", font=_load_font(44, bold=True), fill=saffron, anchor="mm")
+    elif format_mode == "what_if_scenario":
+        # Vibrant cosmic indigo & teal geometric grid + glowing rings
+        for y in range(0, height, 2):
+            draw.rectangle([0, y, width, y + 2], fill=_blend((17, 24, 39), (14, 116, 144), y / max(1, height - 1)))
+        for gx in range(0, width, 120):
+            draw.line([(gx, 0), (gx, height)], fill=(30, 64, 100), width=2)
+        for gy in range(0, height, 120):
+            draw.line([(0, gy), (width, gy)], fill=(30, 64, 100), width=2)
+        cx, cy = width // 2, 740
+        for r in (480, 370, 260):
+            draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(56, 189, 248), width=4)
+        for i in range(14):
+            sx = (i * 193 + scene_num * 37) % width
+            sy = (i * 149 + 180) % 680
+            draw.ellipse([sx - 4, sy - 4, sx + 4, sy + 4], fill=(254, 240, 138))
+        draw.rectangle([0, 0, width, 148], fill=(15, 23, 42))
+        draw.text((width // 2, 74), "WHAT IF...?", font=_load_font(48, bold=True), fill=(56, 189, 248), anchor="mm")
+    else:
+        # twist_micro_drama: cinematic evening skyline + spotlight + film bar
+        top_c, bot_c = ((30, 27, 75), (88, 28, 135)) if is_punchline else ((15, 23, 42), (51, 65, 85))
+        for y in range(0, height, 2):
+            draw.rectangle([0, y, width, y + 2], fill=_blend(top_c, bot_c, y / max(1, height - 1)))
+        # Spotlight cone behind character
+        draw.polygon([(width // 2 - 110, 0), (width // 2 + 110, 0), (width - 60, 1280), (60, 1280)], fill=_blend(bot_c, saffron, 0.22))
+        # Minimal night skyline silhouette
+        skyline = [(0, 910, 150), (130, 820, 180), (295, 940, 150), (430, 790, 210), (620, 860, 180), (790, 770, 190), (960, 890, 140)]
+        for bx, by, bw in skyline:
+            draw.rectangle([bx, by, bx + bw, 1280], fill=(15, 23, 42), outline=(30, 41, 59), width=3)
+            for wx in range(bx + 24, bx + bw - 30, 46):
+                for wy in range(by + 36, 1210, 72):
+                    if (wx + wy + scene_num) % 4 == 0:
+                        draw.rectangle([wx, wy, wx + 18, wy + 28], fill=(254, 240, 138))
+        draw.rectangle([0, 0, width, 138], fill=(9, 11, 16))
+        draw.text((width // 2, 69), "MICRO-DRAMA  •  CLIPS OF STORY", font=_load_font(34, bold=True), fill=saffron, anchor="mm")
+
+    # Subtle bottom frame band (keeps safe zone super clean)
+    draw.rectangle([0, 1250, width, height], fill=(15, 23, 42), outline=ink, width=6)
+
+
 def _render_illustrated_fallback_frame(
     beat: SceneBeat,
     total_scenes: int,
@@ -547,12 +629,14 @@ def _render_illustrated_fallback_frame(
     width: int,
     height: int,
     out_png: Path,
+    format_mode: str = "raju_chai_corner",
 ) -> str:
-    """Draw a rich, layered 9:16 2D cartoon scene card at Raju Chai Corner."""
+    """Draw a rich 9:16 2D scene card adapted to format_mode (no tea stall on non-chai formats)."""
     palette = story_bible.get("visual_style", {}).get("palette", {})
     ink = _hex_to_rgb(palette.get("espresso_ink", "#291811"))
     cream = _hex_to_rgb(palette.get("warm_cream", "#FFF7ED"))
     terracotta = _hex_to_rgb(palette.get("terracotta", "#EA580C"))
+    uses_chai = bool(story_bible.get("formats", {}).get(format_mode, {}).get("uses_chai_props", format_mode == "raju_chai_corner"))
 
     char_info = next(
         (c for c in story_bible.get("characters", []) if c["id"] == beat.character_id),
@@ -570,7 +654,10 @@ def _render_illustrated_fallback_frame(
 
     img = Image.new("RGB", (width, height), cream)
     draw = ImageDraw.Draw(img)
-    _draw_layered_background(draw, width, height, beat.scene_number, beat.is_punchline, palette)
+    if uses_chai:
+        _draw_layered_background(draw, width, height, beat.scene_number, beat.is_punchline, palette)
+    else:
+        _draw_non_chai_background(draw, width, height, beat.scene_number, beat.is_punchline, format_mode, palette)
 
     # Subtle alternating horizontal framing shifts per scene for visual dynamism
     shift_x = ((beat.scene_number % 3) - 1) * 48
@@ -588,7 +675,8 @@ def _render_illustrated_fallback_frame(
     )
     if beat.character_id == "raju":
         draw.rounded_rectangle([cx - 135, body_top + 38, cx + 135, body_top + 410], radius=36, fill=primary, outline=ink, width=8)
-        draw.rounded_rectangle([cx - 195, body_top - 4, cx - 120, body_top + 190], radius=24, fill=cream, outline=ink, width=7)
+        if uses_chai:
+            draw.rounded_rectangle([cx - 195, body_top - 4, cx - 120, body_top + 190], radius=24, fill=cream, outline=ink, width=7)
     elif beat.character_id == "vikram":
         draw.polygon([(cx - 60, body_top), (cx, body_top + 78), (cx + 60, body_top)], fill=cream, outline=ink)
         draw.line([cx - 140, body_top + 10, cx + 130, body_top + 360], fill=(30, 41, 59), width=26)
@@ -618,26 +706,22 @@ def _render_illustrated_fallback_frame(
 
     _draw_expression_and_accents(draw, cx, head_y, beat.expression, ink, beat.character_id)
 
-    # Wooden chai stall counter & props
-    counter_y = 1230
-    draw.rectangle([0, counter_y, width, height], fill=(146, 64, 14), outline=ink, width=10)
-    draw.rectangle([0, counter_y, width, counter_y + 46], fill=(180, 83, 9), outline=ink, width=8)
-
-    # Brass kettle on counter left
-    kx, ky = 170, counter_y - 80
-    draw.ellipse([kx - 68, ky - 34, kx + 68, ky + 82], fill=(217, 119, 6), outline=ink, width=7)
-    draw.arc([kx - 82, ky - 62, kx + 82, ky + 34], 180, 360, fill=ink, width=10)
-    draw.polygon([(kx + 58, ky + 10), (kx + 114, ky - 24), (kx + 108, ky + 6), (kx + 64, ky + 44)], fill=(217, 119, 6), outline=ink)
-    # Steaming wisps rising from kettle spout
-    for off in (0, 24):
-        draw.arc([kx + 98 + off, ky - 110 - off, kx + 132 + off, ky - 32 - off], 90, 270, fill=cream, width=6)
-
-    # Steaming glass chai tumbler on counter right
-    gx, gy = width - 175, counter_y - 102
-    draw.polygon([(gx - 42, gy), (gx + 42, gy), (gx + 32, gy + 102), (gx - 32, gy + 102)], fill=(254, 243, 199), outline=ink)
-    draw.polygon([(gx - 36, gy + 24), (gx + 36, gy + 24), (gx + 28, gy + 96), (gx - 28, gy + 96)], fill=(180, 83, 9))
-    for sx in (-16, 0, 16):
-        draw.arc([gx + sx - 12, gy - 72, gx + sx + 12, gy - 12], 90, 270, fill=cream, width=6)
+    # Tea stall counter & kettle ONLY for raju_chai_corner
+    if uses_chai:
+        counter_y = 1230
+        draw.rectangle([0, counter_y, width, height], fill=(146, 64, 14), outline=ink, width=10)
+        draw.rectangle([0, counter_y, width, counter_y + 46], fill=(180, 83, 9), outline=ink, width=8)
+        kx, ky = 170, counter_y - 80
+        draw.ellipse([kx - 68, ky - 34, kx + 68, ky + 82], fill=(217, 119, 6), outline=ink, width=7)
+        draw.arc([kx - 82, ky - 62, kx + 82, ky + 34], 180, 360, fill=ink, width=10)
+        draw.polygon([(kx + 58, ky + 10), (kx + 114, ky - 24), (kx + 108, ky + 6), (kx + 64, ky + 44)], fill=(217, 119, 6), outline=ink)
+        for off in (0, 24):
+            draw.arc([kx + 98 + off, ky - 110 - off, kx + 132 + off, ky - 32 - off], 90, 270, fill=cream, width=6)
+        gx, gy = width - 175, counter_y - 102
+        draw.polygon([(gx - 42, gy), (gx + 42, gy), (gx + 32, gy + 102), (gx - 32, gy + 102)], fill=(254, 243, 199), outline=ink)
+        draw.polygon([(gx - 36, gy + 24), (gx + 36, gy + 24), (gx + 28, gy + 96), (gx - 28, gy + 96)], fill=(180, 83, 9))
+        for sx in (-16, 0, 16):
+            draw.arc([gx + sx - 12, gy - 72, gx + sx + 12, gy - 12], 90, 270, fill=cream, width=6)
 
     # Clean dark scrim in safe-zone for crisp .ass captions
     scrim = Image.new("RGBA", (width, height), (0, 0, 0, 0))
@@ -660,12 +744,13 @@ def _render_illustrated_fallback_frame(
         draw.rounded_rectangle([width // 2 - 195, 364, width // 2 + 195, 422], radius=29, fill=cream, outline=ink, width=5)
         draw.text((width // 2, 393), expr_label, font=_load_font(27, bold=True), fill=ink, anchor="mm")
 
-    # Footer bar below caption safe zone
+    # Footer label reflects the active format universe
+    footer_label = story_bible.get("formats", {}).get(format_mode, {}).get("label", "CLIPS OF STORY").upper()
     short_topic = textwrap.shorten(topic, width=32, placeholder="...")
-    draw.text((width // 2, 1790), f"RAJU CHAI CORNER  •  {short_topic}", font=_load_font(36, bold=True), fill=(254, 243, 199), anchor="mm")
+    draw.text((width // 2, 1790), f"{footer_label}  •  {short_topic}", font=_load_font(34, bold=True), fill=(254, 243, 199), anchor="mm")
 
     img.save(out_png, format="PNG")
-    return "fallback:illustrated_card_v2"
+    return f"fallback:{format_mode}_v2_1"
 
 
 def _generate_scene_frame(
@@ -677,14 +762,15 @@ def _generate_scene_frame(
     height: int,
     out_png: Path,
     image_state: dict[str, Any],
+    format_mode: str = "raju_chai_corner",
 ) -> str:
-    """Use upgraded Pillow 2D scenes by default; only call Gemini image gen if ENABLE_IMAGE_GEN=true."""
+    """Use format-aware Pillow 2D scenes by default; only call Gemini image gen if ENABLE_IMAGE_GEN=true."""
     if not image_state.get("disabled"):
         style = story_bible.get("visual_style", {})
         char_info = next((c for c in story_bible.get("characters", []) if c["id"] == beat.character_id), {})
         prompt = (
             f"Vertical 9:16 illustration, {style.get('medium', 'clean 2D Indian flat-vector cartoon')}. "
-            f"Character: {char_info.get('signature_look', beat.character_name)}. "
+            f"Format: {format_mode}. Character: {char_info.get('signature_look', beat.character_name)}. "
             f"Expression: {beat.expression.replace('_', ' ')}. Action: {beat.visual_prompt}. "
             f"ZERO text, ZERO watermarks."
         )
@@ -692,7 +778,9 @@ def _generate_scene_frame(
         if source:
             return source
 
-    return _render_illustrated_fallback_frame(beat, total_scenes, topic, story_bible, width, height, out_png)
+    return _render_illustrated_fallback_frame(
+        beat, total_scenes, topic, story_bible, width, height, out_png, format_mode=format_mode
+    )
 
 
 async def _edge_tts_save(text: str, voice: str, rate: str, out_path: Path) -> None:
@@ -948,6 +1036,7 @@ def create_shorts_run(
     run_dir.mkdir(parents=True, exist_ok=True)
 
     # Skip deprecated Imagen calls unless ENABLE_IMAGE_GEN=true
+    format_mode = str((brief or {}).get("format_mode") or "twist_micro_drama").strip()
     image_state: dict[str, Any] = {"disabled": not is_image_gen_enabled(), "warned": False}
     takes_meta: list[dict[str, Any]] = []
 
@@ -996,7 +1085,7 @@ def create_shorts_run(
             src = _generate_scene_frame(
                 beat=beat, total_scenes=len(take.scenes), topic=pkg.topic,
                 story_bible=story_bible, width=width, height=height,
-                out_png=frame_png, image_state=image_state,
+                out_png=frame_png, image_state=image_state, format_mode=format_mode,
             )
             frame_sources.append(src)
 
@@ -1059,6 +1148,7 @@ def create_shorts_run(
         "channel_id": cfg.channel_id,
         "aspect_ratio": cfg.aspect_ratio,
         "visual_mode": visual_mode,
+        "format_mode": format_mode,
         "story_bible_version": story_bible.get("bible_version", "1.0"),
         "topic": pkg.topic,
         "angle": pkg.angle,

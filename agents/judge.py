@@ -58,10 +58,11 @@ class JudgeDecision(BaseModel):
     winner: str
     reason: str
     lesson_takeaway: str = ""
+    spin_off_idea: str = ""
     scores: list[TakeScore]
 
 
-def _weighted_total(score: TakeScore) -> float:
+def _weighted_total(score: TakeScore, novelty_penalty: float = 0.0) -> float:
     base = (
         score.hook * CARTOON_WEIGHTS["hook"]
         + score.twist_payoff * CARTOON_WEIGHTS["twist_payoff"]
@@ -69,12 +70,12 @@ def _weighted_total(score: TakeScore) -> float:
         + score.caption_readability * CARTOON_WEIGHTS["caption_readability"]
         + score.originality_safety * CARTOON_WEIGHTS["originality_safety"]
     )
-    # Deterministic duration penalty if outside 90-180s
     if not score.duration_ok:
         base -= 12.0
-    # Strict penalty if copyright/originality check fails
     if not score.copyright_safe:
         base -= 35.0
+    if novelty_penalty > 0:
+        base -= novelty_penalty
     return round(max(0.0, min(100.0, base)), 2)
 
 
@@ -88,11 +89,13 @@ def _check_local_safety(narration: str) -> tuple[bool, str]:
 
 def _append_lesson(decision: dict[str, Any], meta: dict[str, Any]) -> None:
     lessons = load_lessons_learned()
+    fmt = str(meta.get("format_mode") or "raju_chai_corner")
     takeaway = decision.get("lesson_takeaway") or f"Winner {decision['winner']} ({decision['winner_score']}/100): {decision['reason']}"
     lessons.setdefault("run_takeaways", []).append(
         {
             "run_id": decision["run_id"],
             "topic": meta.get("topic"),
+            "format_mode": fmt,
             "winner": decision["winner"],
             "winner_score": decision["winner_score"],
             "takeaway": takeaway[:240],
@@ -101,21 +104,36 @@ def _append_lesson(decision: dict[str, Any], meta: dict[str, Any]) -> None:
     )
     lessons["run_takeaways"] = lessons["run_takeaways"][-20:]
 
-    # Track weakest hook if below 75
+    # Track winning formats
+    wf = lessons.setdefault("winning_formats", {})
+    wf[fmt] = int(wf.get(fmt, 0)) + 1
+
+    # Retire weak hooks (< 72) and keep recent critiques
     for s in decision.get("scores", []):
         if s.get("hook", 100) < 75:
             lessons.setdefault("weak_hooks", []).append(
                 f"{meta.get('topic')} ({s.get('take_file')}): {s.get('critique', '')[:120]}"
             )
-    lessons["weak_hooks"] = lessons.get("weak_hooks", [])[-12:]
+        if s.get("hook", 100) < 72:
+            take_match = next((t for t in meta.get("takes", []) if t.get("file") == s.get("take_file")), None)
+            if take_match and take_match.get("hook"):
+                lessons.setdefault("retired_hooks", []).append(str(take_match["hook"])[:120])
+    lessons["weak_hooks"] = lessons["weak_hooks"][-12:]
+    lessons["retired_hooks"] = list(dict.fromkeys(lessons["retired_hooks"]))[-15:]
 
+    # Queue spin-off mutations from top-scoring runs
     if decision.get("winner_score", 0) >= 85 and meta.get("topic"):
-        lessons.setdefault("top_angles", []).append(f"{meta.get('topic')} — {meta.get('angle', '')[:100]}")
-    lessons["top_angles"] = lessons.get("top_angles", [])[-12:]
+        lessons.setdefault("top_angles", []).append(f"[{fmt}] {meta.get('topic')} - {meta.get('angle', '')[:100]}")
+        spin_off = str(decision.get("spin_off_idea") or "").strip()
+        if spin_off:
+            lessons.setdefault("mutation_queue", []).append(
+                {"source_run": decision["run_id"], "format_mode": fmt, "idea": spin_off[:160]}
+            )
+    lessons["top_angles"] = lessons["top_angles"][-12:]
+    lessons["mutation_queue"] = lessons.get("mutation_queue", [])[-12:]
 
     save_lessons_learned(lessons)
-    print(f"[judge] Lesson saved -> {takeaway[:160]}")
-
+    print(f"[judge] Lesson saved [{fmt}] -> {takeaway[:160]}")
 
 def judge_run(run_dir: Path | str | None = None) -> dict[str, Any]:
     """Evaluate 3 cartoon Shorts takes with strict duration & copyright/monetization checks."""
@@ -192,6 +210,7 @@ Return ONLY valid JSON:
   "winner": "take_1.mp4",
   "reason": "2 concise sentences explaining why this take wins.",
   "lesson_takeaway": "1 concrete improvement lesson for the next script run.",
+  "spin_off_idea": "1 fresh spin-off episode idea inspired by the winning take.",
   "scores": [
     {{
       "take_file": "take_1.mp4",
@@ -217,6 +236,8 @@ Return ONLY valid JSON:
     except Exception as exc:
         raise RuntimeError(f"Failed to parse judge decision JSON: {exc}\nRaw:\n{raw_text[:800]}") from exc
 
+    lessons_mem = load_lessons_learned()
+    retired_hooks = [str(h).lower() for h in lessons_mem.get("retired_hooks", [])]
     valid_files = {t["file"] for t in verified_takes}
     for s in parsed.scores:
         lc = local_checks.get(s.take_file, {})
@@ -228,9 +249,15 @@ Return ONLY valid JSON:
             s.copyright_safe = False
             s.safety_notes = str(lc.get("safety_notes", "Safety gate failed"))
             s.originality_safety = min(s.originality_safety, 40)
+        # Novelty/repetition penalty if take reuses a retired hook
+        take_entry = next((t for t in takes if t.get("file") == s.take_file), {})
+        hook_low = str(take_entry.get("hook", "")).lower()
+        novelty_penalty = 8.0 if (hook_low and any(rh and rh in hook_low for rh in retired_hooks)) else 0.0
+        if novelty_penalty > 0:
+            s.safety_notes = f"{s.safety_notes}; repetition penalty (-8.0)"
         s.retention_pacing = s.twist_payoff
         s.visual_match = s.visual_story_clarity
-        s.total_score = _weighted_total(s)
+        s.total_score = _weighted_total(s, novelty_penalty=novelty_penalty)
 
     best_score_entry = max(
         [s for s in parsed.scores if s.take_file in valid_files],
@@ -253,6 +280,8 @@ Return ONLY valid JSON:
         "safety_notes": best_score_entry.safety_notes,
         "reason": parsed.reason,
         "lesson_takeaway": parsed.lesson_takeaway,
+        "spin_off_idea": parsed.spin_off_idea,
+        "format_mode": meta.get("format_mode", "raju_chai_corner"),
         "scores": [s.model_dump() for s in parsed.scores],
         "weights": CARTOON_WEIGHTS,
         "model": model,

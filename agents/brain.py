@@ -1,9 +1,9 @@
-"""Brain Agent v2.0: 95-125s story showrunner with self-learning from past runs.
+"""Brain Agent v2.1: Multi-format rotation, wildcard experimental take, and self-learning memory.
 
-Maintains `output/lessons_learned.json` recording lowest-scoring Judge criteria,
-weak hooks, repeated topics, and top-performing angles, and feeds those lessons
-into every new Gemini prompt. Targets 10-14 distinct scenes (~230-300 Hinglish words)
-so every Short lands strictly between 90s and 180s.
+Rotates across all 5 universes in `story_bible.json` (`raju_chai_corner`, `twist_micro_drama`,
+`myth_vs_reality`, `street_debate`, `what_if_scenario`), avoiding the last 10 topics/formats,
+maintaining `output/lessons_learned.json` (`winning_formats`, `retired_hooks`, `mutation_queue`),
+and reserving Take 3 as an experimental `"wildcard_experimental"` concept.
 """
 
 from __future__ import annotations
@@ -30,18 +30,43 @@ from agents.config import (
 )
 from agents.telemetry import emit_event
 
-FALLBACK_PREMISES = [
-    ("Ek Cup Chai Ka 100 Rupee Bet", "Vikram challenges Raju to double a 100-rupee bill using only chai-stall math, and Seth tries stealing the trick."),
-    ("Seth Ji Ka Secret Udhaar Register", "Raju exposes Seth's secret diary of free biscuits with a courtroom-style comedy twist at the tea stall."),
-    ("Free Wi-Fi Password Challenge", "Raju puts a sneaky Hinglish riddle as the Wi-Fi password; Vikram thinks he cracked it until the final punchline flips everything."),
-    ("Double Refund Garam Chai Twist", "Seth complains his chai isn't hot enough for a free refill, triggering a hilarious escalation across the whole market."),
+DEFAULT_FORMATS = [
+    "raju_chai_corner",
+    "twist_micro_drama",
+    "myth_vs_reality",
+    "street_debate",
+    "what_if_scenario",
 ]
+
+FALLBACK_BY_FORMAT: dict[str, tuple[str, str]] = {
+    "raju_chai_corner": (
+        "Ek Cup Chai Ka 100 Rupee Bet",
+        "Vikram challenges Raju to double a 100-rupee bill using chai-stall math, and Seth tries stealing the trick.",
+    ),
+    "twist_micro_drama": (
+        "The Lost Envelope On The Night Metro",
+        "A tired commuter finds a sealed envelope with a note saying 'Open at your stop' — leading to an emotional twist.",
+    ),
+    "myth_vs_reality": (
+        "3 Daily Phone Myths You Still Believe",
+        "Exposing everyday charging, Wi-Fi, and screen-brightness myths with crisp Hinglish comparisons.",
+    ),
+    "street_debate": (
+        "Salary Job vs Freelance: Who Wins In 2027?",
+        "Two friends clash with sharp real-world logic before flipping the verdict on both sides.",
+    ),
+    "what_if_scenario": (
+        "What If Everyone's Honesty Score Floated Above Them?",
+        "One morning every person wakes up with a live honesty meter — chaos turns into a hilarious twist.",
+    ),
+}
 
 
 class BrainBrief(BaseModel):
     topic: str
     angle: str
     trend_angle: str = "new_trend_format"
+    format_mode: str = "twist_micro_drama"
     source: str = "gemini_brain"
     target_duration_sec: int = 105
     target_scene_count: int = 12
@@ -49,6 +74,8 @@ class BrainBrief(BaseModel):
     preferred_style: str = "twist_and_payoff"
     featured_characters: list[str] = Field(default_factory=lambda: ["raju", "vikram", "seth"])
     avoid_topics: list[str] = Field(default_factory=list)
+    avoid_formats: list[str] = Field(default_factory=list)
+    retired_hooks: list[str] = Field(default_factory=list)
     lessons_applied: list[str] = Field(default_factory=list)
     take_directives: dict[str, str] = Field(default_factory=dict)
     generated_at: str = Field(default_factory=utc_now_iso)
@@ -74,26 +101,26 @@ def _is_too_similar(candidate: str, recent_topics: list[str]) -> bool:
 
 def load_lessons_learned() -> dict[str, Any]:
     """Load persisted self-learning memory from output/lessons_learned.json."""
+    defaults: dict[str, Any] = {
+        "updated_at": utc_now_iso(),
+        "lowest_scoring_criteria": {},
+        "weak_hooks": [],
+        "retired_hooks": [],
+        "repeated_topics": [],
+        "winning_formats": {},
+        "top_angles": [],
+        "mutation_queue": [],
+        "run_takeaways": [],
+    }
     if not LESSONS_LEARNED_PATH.exists():
-        return {
-            "updated_at": utc_now_iso(),
-            "lowest_scoring_criteria": {},
-            "weak_hooks": [],
-            "repeated_topics": [],
-            "top_angles": [],
-            "run_takeaways": [],
-        }
+        return defaults
     try:
-        return json.loads(LESSONS_LEARNED_PATH.read_text(encoding="utf-8"))
+        loaded = json.loads(LESSONS_LEARNED_PATH.read_text(encoding="utf-8"))
+        for k, v in defaults.items():
+            loaded.setdefault(k, v)
+        return loaded
     except Exception:
-        return {
-            "updated_at": utc_now_iso(),
-            "lowest_scoring_criteria": {},
-            "weak_hooks": [],
-            "repeated_topics": [],
-            "top_angles": [],
-            "run_takeaways": [],
-        }
+        return defaults
 
 
 def save_lessons_learned(data: dict[str, Any]) -> dict[str, Any]:
@@ -103,9 +130,10 @@ def save_lessons_learned(data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
-def _collect_run_history(limit: int = 15) -> tuple[list[str], dict[str, int], dict[str, list[float]]]:
-    """Return (recent_topics, winning_style_counts, criterion_scores_map) from past runs."""
+def _collect_run_history(limit: int = 10) -> tuple[list[str], list[str], dict[str, int], dict[str, list[float]]]:
+    """Return (recent_topics, recent_formats, winning_style_counts, criterion_scores_map)."""
     recent_topics: list[str] = []
+    recent_formats: list[str] = []
     style_wins: dict[str, int] = {}
     crit_scores: dict[str, list[float]] = {
         "hook": [],
@@ -115,7 +143,7 @@ def _collect_run_history(limit: int = 15) -> tuple[list[str], dict[str, int], di
         "originality_safety": [],
     }
     if not OUTPUT_DIR.exists():
-        return recent_topics, style_wins, crit_scores
+        return recent_topics, recent_formats, style_wins, crit_scores
 
     run_dirs = sorted(
         [p for p in OUTPUT_DIR.iterdir() if p.is_dir() and p.name.startswith("run_")],
@@ -133,6 +161,9 @@ def _collect_run_history(limit: int = 15) -> tuple[list[str], dict[str, int], di
             topic = str(meta.get("topic", "")).strip()
             if topic:
                 recent_topics.append(topic)
+            fmt = str(meta.get("format_mode") or ("raju_chai_corner" if meta.get("visual_mode") == "animated_story" else "")).strip()
+            if fmt:
+                recent_formats.append(fmt)
             winner_file = meta.get("winner")
             if dec_path.exists():
                 dec = json.loads(dec_path.read_text(encoding="utf-8"))
@@ -154,24 +185,33 @@ def _collect_run_history(limit: int = 15) -> tuple[list[str], dict[str, int], di
                         break
         except Exception:
             continue
-    return recent_topics, style_wins, crit_scores
+    return recent_topics, recent_formats, style_wins, crit_scores
 
 
 def refresh_lessons_from_history() -> dict[str, Any]:
-    """Update output/lessons_learned.json from past run decisions and analytics."""
+    """Update output/lessons_learned.json from past run decisions."""
     lessons = load_lessons_learned()
-    recent_topics, style_wins, crit_scores = _collect_run_history()
+    recent_topics, recent_formats, style_wins, crit_scores = _collect_run_history(limit=10)
 
-    avg_by_crit = {
-        k: round(sum(v) / len(v), 1) for k, v in crit_scores.items() if v
-    }
-    lessons["lowest_scoring_criteria"] = dict(
-        sorted(avg_by_crit.items(), key=lambda kv: kv[1])
-    )
-    lessons["repeated_topics"] = recent_topics[:12]
+    avg_by_crit = {k: round(sum(v) / len(v), 1) for k, v in crit_scores.items() if v}
+    lessons["lowest_scoring_criteria"] = dict(sorted(avg_by_crit.items(), key=lambda kv: kv[1]))
+    lessons["repeated_topics"] = recent_topics[:10]
+    lessons["recent_formats"] = recent_formats[:10]
     if style_wins:
         lessons["winning_styles"] = style_wins
     return save_lessons_learned(lessons)
+
+
+def _choose_rotated_format(available_formats: list[str], recent_formats: list[str]) -> str:
+    """Pick the least-recently-used format so the channel never gets stuck on one universe."""
+    # Prefer formats completely absent from the last few runs
+    last_window = recent_formats[:3]
+    for fmt in available_formats:
+        if fmt not in last_window:
+            return fmt
+    # Otherwise pick the least frequent format in the last 10 runs
+    counts = {fmt: recent_formats.count(fmt) for fmt in available_formats}
+    return min(available_formats, key=lambda f: counts[f])
 
 
 def _load_trends_summary(limit: int = 8) -> list[dict[str, Any]]:
@@ -201,42 +241,48 @@ def _load_analytics_hint() -> str:
 def _fallback_brief(
     explicit_topic: str | None,
     recent_topics: list[str],
+    recent_formats: list[str],
     preferred_style: str,
+    chosen_format: str,
     lessons: dict[str, Any],
 ) -> BrainBrief:
     if explicit_topic and explicit_topic.strip():
         topic = explicit_topic.strip()
-        angle = "Original 95-125s Hinglish comedy story with rising conflict, mid-story re-hook, and twist payoff."
+        angle = f"Original 95-125s {chosen_format} story with mid-story re-hook and loop ending."
         source = "explicit"
         trend_angle = "riding_trend"
     else:
-        chosen = next(
-            ((t, a) for t, a in FALLBACK_PREMISES if not _is_too_similar(t, recent_topics)),
-            FALLBACK_PREMISES[0],
-        )
-        topic, angle = chosen
+        fb_topic, fb_angle = FALLBACK_BY_FORMAT.get(chosen_format, FALLBACK_BY_FORMAT["twist_micro_drama"])
+        if _is_too_similar(fb_topic, recent_topics):
+            for fmt, (t, a) in FALLBACK_BY_FORMAT.items():
+                if not _is_too_similar(t, recent_topics):
+                    chosen_format, fb_topic, fb_angle = fmt, t, a
+                    break
+        topic, angle = fb_topic, fb_angle
         source = "original_fallback"
         trend_angle = "new_trend_format"
 
-    applied = []
+    applied = [f"Rotated format_mode to '{chosen_format}' (avoiding recent repeats)."]
     if lessons.get("lowest_scoring_criteria"):
         weakest = next(iter(lessons["lowest_scoring_criteria"].keys()))
-        applied.append(f"Boost weakest past criterion: {weakest}")
-    applied.append("Maintain 95-125s duration (>= 90s) across 10-14 distinct scenes with ~45s re-hook.")
+        applied.append(f"Boost weakest criterion: {weakest}")
 
     return BrainBrief(
         topic=topic,
         angle=angle,
         trend_angle=trend_angle,
+        format_mode=chosen_format,
         source=source,
         preferred_style=preferred_style,
         featured_characters=["raju", "vikram", "seth"],
         avoid_topics=recent_topics[:10],
+        avoid_formats=recent_formats[:3],
+        retired_hooks=lessons.get("retired_hooks", [])[-8:],
         lessons_applied=applied,
         take_directives={
-            "hook_first_fast": "3-second bold claim/bet hook, rising conflict, crisp ~45s mid-story re-hook, punchline twist & loop ending.",
-            "story_arc_build": "Full 12-scene chai-corner escalation between Raju, Vikram, and Seth with dramatic turns and satisfying reversal.",
-            "twist_and_payoff": "Clever double-bluff setup, false victory at ~45s, shocking final-beat reversal that loops back to scene 1.",
+            "hook_first_fast": "3-second curiosity hook, brisk escalation, ~45s mid-story re-hook, twist payoff.",
+            "story_arc_build": "Full 12-scene emotional/comedic arc inside this format with sharp pacing.",
+            "wildcard_experimental": "WILDCARD: bold unexpected format bend, reverse-chronology or POV flip, high novelty.",
         },
     )
 
@@ -246,106 +292,118 @@ def select_brief(
     cfg: ChannelConfig | None = None,
     run_id: str | None = None,
 ) -> BrainBrief:
-    """Select a fresh 95-125s story topic and self-improved 3-take brief."""
+    """Pick a rotated format_mode, fresh 95-125s topic, and 3-take brief (Take 3 = wildcard)."""
     cfg = cfg or load_channel_config()
     story_bible = load_story_bible()
+    formats_cfg = story_bible.get("formats", {})
+    available_formats = list(formats_cfg.keys()) or DEFAULT_FORMATS
+
     lessons = refresh_lessons_from_history()
-    recent_topics, style_wins, _ = _collect_run_history()
+    recent_topics, recent_formats, style_wins, _ = _collect_run_history(limit=10)
     trends = _load_trends_summary()
     analytics_hint = _load_analytics_hint()
 
+    chosen_format = _choose_rotated_format(available_formats, recent_formats)
     preferred_style = (
         max(style_wins.items(), key=lambda kv: kv[1])[0]
         if style_wins
-        else "twist_and_payoff"
+        else "story_arc_build"
     )
 
     emit_event(
         "brain",
         "started",
-        f"Building 95-125s brief (avoiding {len(recent_topics)} recent topics, top style: {preferred_style})",
+        f"Rotating format -> {chosen_format} (avoiding last {len(recent_topics)} topics/formats)",
         run_id=run_id,
     )
 
     if not os.getenv("GEMINI_API_KEY", "").strip():
-        brief = _fallback_brief(topic, recent_topics, preferred_style, lessons)
-        emit_event("brain", "completed", f"Selected topic (offline fallback): {brief.topic}", run_id=run_id)
+        brief = _fallback_brief(topic, recent_topics, recent_formats, preferred_style, chosen_format, lessons)
+        emit_event("brain", "completed", f"Selected [{brief.format_mode}] '{brief.topic}' (fallback)", run_id=run_id)
         return brief
 
-    chars = [f"{c['id']} ({c['name']})" for c in story_bible.get("characters", [])]
     topic_rule = (
         f'Keep this exact topic premise: "{topic.strip()}".'
         if topic and topic.strip()
         else (
-            "Pick ONE fresh, hilarious, family-friendly street-corner story premise inspired by "
-            "either a riding_trend or a new_trend_format below. NEVER repeat or closely resemble `avoid_topics`."
+            f"Pick ONE fresh, original, non-repetitive premise strictly fitting format `{chosen_format}` "
+            f"({formats_cfg.get(chosen_format, {}).get('description', '')}). "
+            f"NEVER repeat or closely resemble `avoid_topics` or reuse `retired_hooks`."
         )
     )
 
     prompt = f"""You are the self-learning Brain/Showrunner for YouTube Shorts channel "{cfg.channel_name}" ({cfg.channel_handle}).
-Characters available: {', '.join(chars)}.
-TARGET FORMAT: **95–125 seconds** (strictly >= 90s, <= 180s), **10–14 distinct scenes**, ~230–300 spoken Hindi/Hinglish words.
-Structure required: 3-second hook -> rising conflict -> mid-story re-hook at ~45s -> twist/payoff -> loop-friendly ending.
+TARGET FORMAT MODE: `{chosen_format}` — {formats_cfg.get(chosen_format, {}).get('label', chosen_format)}
+Format description: {formats_cfg.get(chosen_format, {}).get('description', '')}
+Available universes (for awareness): {', '.join(available_formats)}
 
-SELF-LEARNING LESSONS FROM PAST RUNS (YOU MUST FIX THESE WEAKNESSES):
+TARGET LENGTH: **95–125 seconds** (strictly >= 90s, <= 180s), **10–14 scenes**, ~230–300 Hinglish words.
+IMPORTANT: Reserve Take 3 (`wildcard_experimental`) as a BOLD EXPERIMENTAL concept (POV flip, reverse story, rapid Q&A twist, or unexpected tone shift).
+
+SELF-LEARNING MEMORY (FIX WEAKNESSES & RETIRE STALE HOOKS):
 {json.dumps({
     "lowest_scoring_criteria": lessons.get("lowest_scoring_criteria", {}),
-    "recent_takeaways": lessons.get("run_takeaways", [])[-6:],
-    "weak_hooks": lessons.get("weak_hooks", [])[-4:],
-    "top_angles": lessons.get("top_angles", [])[-4:],
+    "winning_formats": lessons.get("winning_formats", {}),
+    "retired_hooks": lessons.get("retired_hooks", [])[-6:],
+    "mutation_queue": lessons.get("mutation_queue", [])[-4:],
+    "recent_takeaways": lessons.get("run_takeaways", [])[-5:],
 }, indent=2)}
 
-Past winning style counts: {json.dumps(style_wins)}. Preferred style: `{preferred_style}`.
 Analytics signal: {analytics_hint}
-Recent topics to AVOID repeating: {json.dumps(recent_topics[:12])}
-Top Scout candidates: {json.dumps([{"title": t.get("title"), "trend_angle": t.get("trend_angle", "riding_trend")} for t in trends[:8]])}
+Recent topics to AVOID repeating (last 10): {json.dumps(recent_topics[:10])}
+Recent formats used (avoid repeating): {json.dumps(recent_formats[:5])}
+Scout candidates: {json.dumps([{"title": t.get("title"), "trend_angle": t.get("trend_angle"), "format_mode": t.get("format_mode")} for t in trends[:8]])}
 
 Task:
 {topic_rule}
 
-Return ONLY valid JSON matching this schema:
+Return ONLY valid JSON:
 {{
   "topic": "Short catchy original Hinglish/English title (3-8 words)",
-  "angle": "1 sentence on why this stops viewers and holds retention past 90s",
+  "angle": "1 sentence on why this holds retention past 90s",
   "trend_angle": "riding_trend or new_trend_format",
+  "format_mode": "{chosen_format}",
   "source": "{'explicit' if topic and topic.strip() else 'gemini_brain'}",
   "target_duration_sec": 105,
   "target_scene_count": 12,
   "target_word_count": 265,
   "preferred_style": "{preferred_style}",
   "featured_characters": ["raju", "vikram", "seth"],
-  "avoid_topics": {json.dumps(recent_topics[:8])},
+  "avoid_topics": {json.dumps(recent_topics[:10])},
+  "avoid_formats": {json.dumps(recent_formats[:3])},
+  "retired_hooks": {json.dumps(lessons.get("retired_hooks", [])[-6:])},
   "lessons_applied": ["1-2 concrete fixes applied from lessons_learned"],
   "take_directives": {{
-    "hook_first_fast": "Specific 1-sentence brief for Take 1 (10-14 scenes, ~250 words, mid re-hook)",
-    "story_arc_build": "Specific 1-sentence brief for Take 2 (10-14 scenes, ~265 words, mid re-hook)",
-    "twist_and_payoff": "Specific 1-sentence brief for Take 3 (10-14 scenes, ~280 words, loop ending)"
+    "hook_first_fast": "Specific 1-sentence brief for Take 1",
+    "story_arc_build": "Specific 1-sentence brief for Take 2",
+    "wildcard_experimental": "Specific BOLD experimental twist for Take 3"
   }}
 }}"""
 
     try:
         raw = gemini_generate_content(prompt, model=get_gemini_model())
         brief = BrainBrief.model_validate(json.loads(strip_json_fences(raw)))
+        brief.format_mode = brief.format_mode if brief.format_mode in available_formats else chosen_format
         brief.target_duration_sec = max(95, min(125, brief.target_duration_sec))
         brief.target_scene_count = max(10, min(14, brief.target_scene_count))
         brief.target_word_count = max(230, min(300, brief.target_word_count))
 
         if not (topic and topic.strip()) and _is_too_similar(brief.topic, recent_topics):
             print(f"[brain] Proposed topic '{brief.topic}' was too close to recent runs; using fresh fallback.")
-            brief = _fallback_brief(None, recent_topics, preferred_style, lessons)
+            brief = _fallback_brief(None, recent_topics, recent_formats, preferred_style, chosen_format, lessons)
 
         emit_event(
             "brain",
             "completed",
-            f"Picked 95-125s topic: '{brief.topic}' ({brief.trend_angle}, {brief.target_scene_count} scenes)",
+            f"Picked [{brief.format_mode}] '{brief.topic}' (Take 3 = wildcard)",
             run_id=run_id,
-            meta={"topic": brief.topic, "trend_angle": brief.trend_angle, "target_duration_sec": brief.target_duration_sec},
+            meta={"topic": brief.topic, "format_mode": brief.format_mode, "trend_angle": brief.trend_angle},
         )
-        print(f"[brain] Brief ready: '{brief.topic}' ({brief.trend_angle}, target {brief.target_duration_sec}s)")
+        print(f"[brain] Brief ready: [{brief.format_mode}] '{brief.topic}' ({brief.trend_angle}, Take 3 = wildcard)")
         return brief
     except Exception as exc:
         print(f"[brain] Gemini brief failed ({exc}); using deterministic fallback.")
-        brief = _fallback_brief(topic, recent_topics, preferred_style, lessons)
+        brief = _fallback_brief(topic, recent_topics, recent_formats, preferred_style, chosen_format, lessons)
         emit_event("brain", "warning", f"Fallback brief used after error: {exc}", run_id=run_id)
         return brief
 
@@ -353,7 +411,7 @@ Return ONLY valid JSON matching this schema:
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Pick the next 95-125s story topic and 3-take brief.")
+    parser = argparse.ArgumentParser(description="Pick rotated format_mode & 95-125s story brief.")
     parser.add_argument("--topic", type=str, default=None)
     args = parser.parse_args()
     print(select_brief(topic=args.topic).model_dump_json(indent=2))

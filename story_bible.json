@@ -75,5 +75,42 @@
     "max_chars_per_line": 22,
     "placement": "lower-middle safe zone (MarginV=420 on 1080x1920) above YouTube Shorts UI buttons",
     "styling": "bold high-contrast white fill, thick dark outline, punchy amber/orange/mint accent color"
+  },
+  "formats": {
+    "raju_chai_corner": {
+      "label": "Raju Chai Corner",
+      "description": "Witty everyday Indian comedy at the vibrant street tea stall starring Raju, Vikram, and Seth.",
+      "visual_theme": "tea_stall",
+      "setting": "Striped saffron awning, hanging fairy lights, steaming brass kettle, glass chai tumbler, bustling market.",
+      "uses_chai_props": true
+    },
+    "twist_micro_drama": {
+      "label": "Twist Micro-Drama",
+      "description": "High-stakes 95-125s slice-of-life mystery or irony story with a jaw-dropping final reversal.",
+      "visual_theme": "cinematic_drama",
+      "setting": "Dramatic evening city skyline, spotlight glow, cinema bar frame, clean expressive silhouettes.",
+      "uses_chai_props": false
+    },
+    "myth_vs_reality": {
+      "label": "Myth vs Reality",
+      "description": "Fast-paced Hinglish myth-busting story exposing everyday beliefs vs surprising facts.",
+      "visual_theme": "split_fact",
+      "setting": "High-contrast crimson vs emerald split card layout, bold MYTH / REALITY badge, crisp graphic accents.",
+      "uses_chai_props": false
+    },
+    "street_debate": {
+      "label": "Street Debate",
+      "description": "Energetic two-sided debate on a relatable everyday dilemma ending with a comment-bait verdict.",
+      "visual_theme": "debate_arena",
+      "setting": "Dynamic diagonal amber-vs-blue VS arena backdrop, bold SIDE A / SIDE B graphic energy.",
+      "uses_chai_props": false
+    },
+    "what_if_scenario": {
+      "label": "What If Scenario",
+      "description": "Imaginative sci-fi or everyday 'What If?' thought experiment told as a punchy mini-story.",
+      "visual_theme": "cosmic_what_if",
+      "setting": "Vibrant indigo-and-teal geometric grid, glowing concentric rings, star accents, futuristic curiosity vibe.",
+      "uses_chai_props": false
+    }
   }
 }

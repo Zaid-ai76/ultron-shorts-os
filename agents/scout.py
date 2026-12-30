@@ -1,8 +1,9 @@
-"""Scout Agent v2.0: Global Trend Radar & Original Trend-Maker.
+"""Scout Agent v2.1: Global Trend Radar & Multi-Format Trend-Maker.
 
 - Pulls Google Trends RSS for India (`IN`) and Global (`US`) plus YouTube RSS.
 - Reddit `hot.json` is disabled (403 Blocked on automated requests).
-- Labels every candidate with `trend_angle`: `"riding_trend"` or `"new_trend_format"`.
+- Labels every candidate with both `trend_angle` (`"riding_trend"` vs `"new_trend_format"`)
+  and `format_mode` across all 5 rotated universes.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from agents.config import (
 )
 from agents.telemetry import emit_event
 
-USER_AGENT = "ultron-shorts-os/2.0 (CLIPS OF STORY; educational storytelling research)"
+USER_AGENT = "ultron-shorts-os/2.1 (CLIPS OF STORY; educational storytelling research)"
 
 UNSAFE_KEYWORDS = {
     "nsfw", "porn", "sex", "murder", "suicide", "terror", "bomb", "riot", "war",
@@ -38,23 +39,38 @@ STORY_BOOST_KEYWORDS = {
     "shocked", "mistake", "clever", "smart", "neighbour", "neighbor", "uncle", "aunty",
     "auto", "metro", "train", "food", "cricket", "festival", "phone", "wifi", "rent",
     "bargain", "deal", "indian", "jugaad", "life", "why", "secret", "truth", "viral",
-    "challenge", "price", "scam", "rule",
+    "challenge", "price", "rule", "myth", "fact", "debate", "what if", "future",
 }
 
-# Original recurring challenge / catchphrase formats ("new_trend_format")
+# Original recurring formats spanning ALL 5 universes ("new_trend_format")
 NEW_TREND_FORMATS = [
-    "Ek Cup Chai Challenge: 100 Rupee Smart Test",
-    "Raju Ka Golden Rule: Free Chai Only If You Beat This Riddle",
-    "Seth Ji Ka Secret Register: Who Owes The Most Chai?",
-    "60 Second Street Debate: Office Boss vs Chaiwala Logic",
-    "Ulta Bill Twist: Jab Discount Se Bill Double Ho Gaya",
-    "Chai Corner Lie Detector: Catch Seth Ji's Biggest Bluff",
+    ("Ek Cup Chai Challenge: 100 Rupee Smart Test", "raju_chai_corner"),
+    ("Lost Wallet Test: Stranger Returned It With A Twist", "twist_micro_drama"),
+    ("5 Everyday Health & Tech Myths Indians Still Believe", "myth_vs_reality"),
+    ("Office Salary vs Small Business: Who Really Wins?", "street_debate"),
+    ("What If Everyone Could See Your Net Worth Above Your Head?", "what_if_scenario"),
+    ("Midnight Auto Ride That Changed One Student's Life", "twist_micro_drama"),
+    ("Phone Battery 100% Overnight: Myth vs Reality", "myth_vs_reality"),
+    ("What If Internet Disappeared For 7 Days In India?", "what_if_scenario"),
 ]
 
 
 def _is_safe_title(title: str) -> bool:
     low = title.lower()
     return not any(word in low for word in UNSAFE_KEYWORDS)
+
+
+def _infer_format_mode(title: str) -> str:
+    low = title.lower()
+    if any(k in low for k in ("what if", "future", "ai ", "space", "2050", "disappear", "robot")):
+        return "what_if_scenario"
+    if any(k in low for k in ("myth", "fact", "truth", "real", "fake", "secret", "science")):
+        return "myth_vs_reality"
+    if any(k in low for k in ("vs", "debate", "better", "who wins", "should", "wrong")):
+        return "street_debate"
+    if any(k in low for k in ("chai", "tea", "seth", "raju", "stall", "biscuit")):
+        return "raju_chai_corner"
+    return "twist_micro_drama"
 
 
 def _score_candidate(title: str, source: str, trend_angle: str) -> int:
@@ -107,6 +123,7 @@ def _fetch_google_trends_rss(geo: str, limit: int = 12) -> list[dict[str, Any]]:
                     "title": title,
                     "source": source_name,
                     "trend_angle": "riding_trend",
+                    "format_mode": _infer_format_mode(title),
                     "url": link,
                     "score": _score_candidate(title, source_name, "riding_trend"),
                     "captured_at": utc_now_iso(),
@@ -136,6 +153,7 @@ def _fetch_youtube_rss(channel_id: str, limit: int = 10) -> list[dict[str, Any]]
                     "title": title,
                     "source": "youtube_rss",
                     "trend_angle": "riding_trend",
+                    "format_mode": _infer_format_mode(title),
                     "url": link,
                     "score": _score_candidate(title, "youtube_rss", "riding_trend"),
                     "captured_at": utc_now_iso(),
@@ -153,11 +171,12 @@ def _build_trend_maker_candidates() -> list[dict[str, Any]]:
             "title": title,
             "source": "trend_maker_format",
             "trend_angle": "new_trend_format",
+            "format_mode": format_mode,
             "url": "",
             "score": _score_candidate(title, "trend_maker_format", "new_trend_format"),
             "captured_at": utc_now_iso(),
         }
-        for title in NEW_TREND_FORMATS
+        for title, format_mode in NEW_TREND_FORMATS
     ]
 
 
@@ -195,9 +214,9 @@ def _upsert_supabase_trends(candidates: list[dict[str, Any]], channel_id: str) -
 
 
 def run_scout(cfg: ChannelConfig | None = None, run_id: str | None = None) -> dict[str, Any]:
-    """Collect global + India Google Trends RSS, YouTube RSS, and original trend-maker formats."""
+    """Collect global + India Google Trends RSS, YouTube RSS, and multi-format trend-maker concepts."""
     cfg = cfg or load_channel_config()
-    emit_event("scout", "started", f"Scanning global/IN trends & formats for {cfg.channel_handle}", run_id=run_id)
+    emit_event("scout", "started", f"Scanning global/IN trends & multi-format ideas for {cfg.channel_handle}", run_id=run_id)
 
     raw_items: list[dict[str, Any]] = []
     raw_items.extend(_fetch_google_trends_rss("IN"))
@@ -228,14 +247,15 @@ def run_scout(cfg: ChannelConfig | None = None, run_id: str | None = None) -> di
 
     riding = sum(1 for c in candidates if c.get("trend_angle") == "riding_trend")
     new_fmt = sum(1 for c in candidates if c.get("trend_angle") == "new_trend_format")
+    formats_seen = sorted({c.get("format_mode", "twist_micro_drama") for c in candidates})
     emit_event(
         "scout",
         "completed",
-        f"Saved {len(candidates)} candidates ({riding} riding_trend, {new_fmt} new_trend_format) + {len(own_videos)} YT RSS items.",
+        f"Saved {len(candidates)} candidates ({riding} riding, {new_fmt} new format) across {len(formats_seen)} formats.",
         run_id=run_id,
-        meta={"candidate_count": len(candidates), "riding_trend": riding, "new_trend_format": new_fmt},
+        meta={"candidate_count": len(candidates), "formats": formats_seen},
     )
-    print(f"[scout] Saved {len(candidates[:30])} candidates ({riding} riding, {new_fmt} new format) -> {TRENDS_PATH}")
+    print(f"[scout] Saved {len(candidates[:30])} candidates ({riding} riding, {new_fmt} new format) across {formats_seen} -> {TRENDS_PATH}")
     return payload
 
 
