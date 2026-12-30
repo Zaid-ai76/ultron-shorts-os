@@ -276,9 +276,11 @@ def judge_run(run_dir: Path | str | None = None) -> dict[str, Any]:
         if meta.get("arc_id")
         else "Standalone episode"
     )
+    cast_names = [c.get("name") for c in meta.get("cast_characters", []) if isinstance(c, dict)]
+    cast_line = f" | Cast: {', '.join(cast_names)}" if cast_names else ""
     model = get_gemini_model()
     prompt = f"""You are a strict YouTube Shorts Executive Producer & Monetization Safety Reviewer for "{meta.get('channel_name')}" ({meta.get('channel_handle')}).
-Topic: {meta.get('topic')} | Pillar: {meta.get('content_pillar') or meta.get('format_mode')} | {arc_line}
+Topic: {meta.get('topic')} | Pillar: {meta.get('content_pillar') or meta.get('format_mode')} | {arc_line}{cast_line}
 
 Evaluate each take 0-100 on:
 1. `hook`: 3-second stopping power (25%).

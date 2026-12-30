@@ -29,6 +29,7 @@
   "characters": [
     {
       "id": "raju",
+      "pillar_lock": "raju_chai_corner_only",
       "name": "Chaiwala Raju",
       "role": "Quick-witted, warm-hearted street chai vendor with street-smart humor",
       "signature_look": "Original 2D cartoon young Indian man, neat wavy dark hair, cheerful mustache, bright saffron-yellow apron over a teal half-sleeve kurta, small towel tucked on his shoulder, holding a steaming brass chai kettle.",

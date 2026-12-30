@@ -1,15 +1,11 @@
-"""Brain Agent v2.2: Human-Style Two-Stage Brain (Spark -> Taste Filter) + 10-Part Sagas.
+"""Brain Agent v5.0: Human-Style Two-Stage Brain + 10-Part Sagas + Dynamic Cast Generator.
 
-Stage 1 (Spark):
-  Generates 5 raw curiosity/tension sparks blending live trends, `lessons_learned.json`
-  (`winner_dna` + weak criteria + viewer performance), and `story_arcs.json`.
-
-Stage 2 (Taste Filter & Arc Decision):
-  - If an `active_arc` exists with `episode_number < 10`, advances to `episode_number + 1`,
-    resolving 1 open loop, introducing a fresh mini-twist, and requiring a 3-second
-    standalone cold-open recap hook for first-time viewers.
-  - Otherwise picks the strongest new spark, selects a `pillar` NOT used in the last
-    2 arcs/runs, and starts a fresh 10-part saga (`episode 1/10`).
+- Keeps `Raju`, `Vikram`, and `Seth` STRICTLY for the `raju_chai_corner` pillar (10% weight).
+- For the 5 non-chai pillars (`everyday_twist_fable`, `what_if_scenario`, `micro_documentary`,
+  `clue_mystery_riddle`, `heartwarming_moment`), generates a brand-new diverse cast of 3-6
+  characters per 10-part arc and stores them inside `output/story_arcs.json` (`active_arc.characters`).
+- Mid-Arc Cast Expansion: for Episodes 2-10, introduces 1 new guest/twist character every
+  2-3 episodes so the cast grows and stays fresh.
 """
 
 from __future__ import annotations
@@ -19,7 +15,7 @@ import os
 import random
 import re
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -50,6 +46,15 @@ DEFAULT_PILLARS = [
 ]
 
 TOTAL_ARC_EPISODES = 10
+RESERVED_CHAI_NAMES = {"raju", "vikram", "seth", "chaiwala raju", "smart customer vikram", "shopkeeper seth"}
+
+ALLOWED_AGE_GROUPS = ("kid", "young_adult", "adult", "elder")
+ALLOWED_GENDERS = ("male", "female", "neutral")
+ALLOWED_HAIR_STYLES = ("short_wavy", "spiky", "bun", "ponytail", "bob", "curly", "bald_sides", "neat_part")
+ALLOWED_ACCESSORIES = ("none", "glasses", "hat", "scarf", "badge", "apron")
+
+SKIN_TONE_POOL = ["#F1C27D", "#E0AC69", "#D99A6C", "#C68642", "#A96E44", "#8D5524"]
+OUTFIT_COLOR_POOL = ["#2563EB", "#0D9488", "#E11D48", "#7C3AED", "#D97706", "#059669", "#EA580C", "#4F46E5"]
 
 FALLBACK_BY_PILLAR: dict[str, tuple[str, str, list[str]]] = {
     "everyday_twist_fable": (
@@ -69,7 +74,7 @@ FALLBACK_BY_PILLAR: dict[str, tuple[str, str, list[str]]] = {
     ),
     "clue_mystery_riddle": (
         "The Clocktower Riddle Trail",
-        "Three curious friends follow clever clues left behind by a playful retired watchmaker.",
+        "Three curious investigators follow clever clues left behind by a playful retired watchmaker.",
         ["What does the brass key in the station clock open?", "Why are all clues pointing back to Episode 1?"],
     ),
     "heartwarming_moment": (
@@ -83,6 +88,69 @@ FALLBACK_BY_PILLAR: dict[str, tuple[str, str, list[str]]] = {
         ["Who secretly solved Seth's unbeaten riddle?", "What prize is locked inside the brass tin?"],
     ),
 }
+
+# Pre-curated diverse non-chai fallback casts (ZERO Raju/Vikram/Seth!)
+FALLBACK_CASTS_BY_PILLAR: dict[str, list[dict[str, Any]]] = {
+    "everyday_twist_fable": [
+        {"name": "Ananya", "role": "curious student", "gender": "female", "age_group": "kid", "outfit_color": "#0D9488", "skin_tone": "#E0AC69", "hair_style": "ponytail", "accessory": "scarf", "personality": "observant"},
+        {"name": "Dev", "role": "baker neighbor", "gender": "male", "age_group": "adult", "outfit_color": "#D97706", "skin_tone": "#C68642", "hair_style": "neat_part", "accessory": "apron", "personality": "warm"},
+        {"name": "Kamla Dadi", "role": "wise grandmother", "gender": "female", "age_group": "elder", "outfit_color": "#7C3AED", "skin_tone": "#D99A6C", "hair_style": "bun", "accessory": "glasses", "personality": "gentle"},
+        {"name": "Kabir", "role": "energetic friend", "gender": "male", "age_group": "young_adult", "outfit_color": "#2563EB", "skin_tone": "#A96E44", "hair_style": "spiky", "accessory": "none", "personality": "playful"},
+    ],
+    "what_if_scenario": [
+        {"name": "Aarav", "role": "young inventor", "gender": "male", "age_group": "young_adult", "outfit_color": "#4F46E5", "skin_tone": "#D99A6C", "hair_style": "curly", "accessory": "glasses", "personality": "curious"},
+        {"name": "Meera", "role": "science teacher", "gender": "female", "age_group": "adult", "outfit_color": "#059669", "skin_tone": "#E0AC69", "hair_style": "bob", "accessory": "badge", "personality": "sharp"},
+        {"name": "Pihu", "role": "time-watcher kid", "gender": "female", "age_group": "kid", "outfit_color": "#E11D48", "skin_tone": "#F1C27D", "hair_style": "ponytail", "accessory": "hat", "personality": "excitable"},
+        {"name": "Narrator", "role": "story narrator", "gender": "male", "age_group": "adult", "outfit_color": "#0D9488", "skin_tone": "#C68642", "hair_style": "short_wavy", "accessory": "none", "personality": "calm"},
+    ],
+    "micro_documentary": [
+        {"name": "Narrator", "role": "documentary host", "gender": "male", "age_group": "adult", "outfit_color": "#D97706", "skin_tone": "#C68642", "hair_style": "neat_part", "accessory": "glasses", "personality": "engaging"},
+        {"name": "Tara", "role": "history student", "gender": "female", "age_group": "young_adult", "outfit_color": "#0D9488", "skin_tone": "#E0AC69", "hair_style": "bob", "accessory": "scarf", "personality": "inquisitive"},
+        {"name": "Professor Rao", "role": "archive elder", "gender": "male", "age_group": "elder", "outfit_color": "#4F46E5", "skin_tone": "#A96E44", "hair_style": "bald_sides", "accessory": "glasses", "personality": "authoritative"},
+        {"name": "Rohan", "role": "workshop apprentice", "gender": "male", "age_group": "kid", "outfit_color": "#EA580C", "skin_tone": "#D99A6C", "hair_style": "spiky", "accessory": "apron", "personality": "eager"},
+    ],
+    "clue_mystery_riddle": [
+        {"name": "Inspector Maya", "role": "junior detective", "gender": "female", "age_group": "young_adult", "outfit_color": "#2563EB", "skin_tone": "#E0AC69", "hair_style": "ponytail", "accessory": "badge", "personality": "clever"},
+        {"name": "Chintu", "role": "eagle-eyed kid", "gender": "male", "age_group": "kid", "outfit_color": "#059669", "skin_tone": "#D99A6C", "hair_style": "spiky", "accessory": "hat", "personality": "bold"},
+        {"name": "Mr. Khanna", "role": "strict watchmaker", "gender": "male", "age_group": "elder", "outfit_color": "#7C3AED", "skin_tone": "#C68642", "hair_style": "bald_sides", "accessory": "glasses", "personality": "stern"},
+        {"name": "Neha", "role": "station librarian", "gender": "female", "age_group": "adult", "outfit_color": "#E11D48", "skin_tone": "#F1C27D", "hair_style": "bun", "accessory": "scarf", "personality": "calm"},
+    ],
+    "heartwarming_moment": [
+        {"name": "Dada Ji", "role": "retired teacher", "gender": "male", "age_group": "elder", "outfit_color": "#D97706", "skin_tone": "#C68642", "hair_style": "bald_sides", "accessory": "glasses", "personality": "kind"},
+        {"name": "Zoya", "role": "young booklover", "gender": "female", "age_group": "kid", "outfit_color": "#E11D48", "skin_tone": "#D99A6C", "hair_style": "curly", "accessory": "scarf", "personality": "bright"},
+        {"name": "Arjun", "role": "bus conductor", "gender": "male", "age_group": "adult", "outfit_color": "#0D9488", "skin_tone": "#A96E44", "hair_style": "short_wavy", "accessory": "badge", "personality": "helpful"},
+        {"name": "Simran", "role": "music student", "gender": "female", "age_group": "young_adult", "outfit_color": "#4F46E5", "skin_tone": "#E0AC69", "hair_style": "bob", "accessory": "none", "personality": "warm"},
+    ],
+}
+
+FALLBACK_GUEST_POOL: list[dict[str, Any]] = [
+    {"name": "Farhan", "role": "travelling postman", "gender": "male", "age_group": "young_adult", "outfit_color": "#EA580C", "skin_tone": "#C68642", "hair_style": "short_wavy", "accessory": "hat", "personality": "mysterious"},
+    {"name": "Savitri", "role": "flower seller", "gender": "female", "age_group": "adult", "outfit_color": "#059669", "skin_tone": "#A96E44", "hair_style": "bun", "accessory": "scarf", "personality": "observant"},
+    {"name": "Bittu", "role": "bicycle courier kid", "gender": "male", "age_group": "kid", "outfit_color": "#2563EB", "skin_tone": "#E0AC69", "hair_style": "spiky", "accessory": "cap" if False else "hat", "personality": "energetic"},
+    {"name": "Dr. Kavita", "role": "stern rival scientist", "gender": "female", "age_group": "adult", "outfit_color": "#7C3AED", "skin_tone": "#D99A6C", "hair_style": "bob", "accessory": "glasses", "personality": "strict"},
+    {"name": "Raghuveer", "role": "retired station master", "gender": "male", "age_group": "elder", "outfit_color": "#4F46E5", "skin_tone": "#8D5524", "hair_style": "neat_part", "accessory": "badge", "personality": "stern"},
+    {"name": "Diya", "role": "clever photographer", "gender": "female", "age_group": "young_adult", "outfit_color": "#E11D48", "skin_tone": "#F1C27D", "hair_style": "ponytail", "accessory": "scarf", "personality": "witty"},
+]
+
+
+class VoiceProfile(BaseModel):
+    voice: str = "hi-IN-MadhurNeural"
+    rate: str = "+2%"
+    pitch: str = "+0Hz"
+
+
+class CastCharacter(BaseModel):
+    id: str = ""
+    name: str
+    role: str
+    gender: Literal["male", "female", "neutral"] = "male"
+    age_group: Literal["kid", "young_adult", "adult", "elder"] = "adult"
+    outfit_color: str = "#2563EB"
+    skin_tone: str = "#D99A6C"
+    hair_style: str = "short_wavy"
+    accessory: Literal["none", "glasses", "hat", "scarf", "badge", "apron"] = "none"
+    personality: str = "friendly"
+    voice_profile: VoiceProfile = Field(default_factory=VoiceProfile)
 
 
 class BrainBrief(BaseModel):
@@ -104,18 +172,293 @@ class BrainBrief(BaseModel):
     recap_summary: str = ""
     standalone_recap_hook: str = ""
     sparks: list[str] = Field(default_factory=list)
+    # Dynamic Cast (v5.0)
+    cast_characters: list[dict[str, Any]] = Field(default_factory=list)
+    new_guest_character: dict[str, Any] | None = None
     # Length & pacing
     target_duration_sec: int = 105
     target_scene_count: int = 12
     target_word_count: int = 265
     preferred_style: str = "proven_format"
-    featured_characters: list[str] = Field(default_factory=lambda: ["raju", "vikram", "seth"])
+    featured_characters: list[str] = Field(default_factory=list)
     avoid_topics: list[str] = Field(default_factory=list)
     avoid_formats: list[str] = Field(default_factory=list)
     retired_hooks: list[str] = Field(default_factory=list)
     lessons_applied: list[str] = Field(default_factory=list)
     take_directives: dict[str, str] = Field(default_factory=dict)
     generated_at: str = Field(default_factory=utc_now_iso)
+
+
+def _slugify(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_") or "character"
+
+
+def _is_chai_reserved_name(name: str) -> bool:
+    low = name.strip().lower()
+    if low in RESERVED_CHAI_NAMES:
+        return True
+    return any(tok in low.split() for tok in ("raju", "vikram", "seth"))
+
+
+def assign_voice_profile(
+    gender: str,
+    age_group: str,
+    role: str = "",
+    personality: str = "",
+    index_offset: int = 0,
+) -> VoiceProfile:
+    """Assign expressive Hindi neural edge-tts voice + rate + pitch preset."""
+    g = gender.lower()
+    age = age_group.lower()
+    meta = f"{role} {personality}".lower()
+
+    if "narrator" in meta or "host" in meta:
+        return VoiceProfile(voice="hi-IN-MadhurNeural", rate="+2%", pitch="+0Hz")
+    if age == "kid":
+        voice = "hi-IN-SwaraNeural" if g == "female" else "hi-IN-MadhurNeural"
+        return VoiceProfile(voice=voice, rate="+10%", pitch="+12Hz")
+    if age == "elder" or any(k in meta for k in ("boss", "stern", "strict", "rival", "watchmaker", "principal", "master")):
+        if g == "female":
+            return VoiceProfile(voice="hi-IN-SwaraNeural", rate="-8%", pitch="-10Hz")
+        return VoiceProfile(voice="hi-IN-MadhurNeural", rate="-8%", pitch="-12Hz")
+    if age == "young_adult" or "energetic" in meta or "friend" in meta or "playful" in meta:
+        voice = "hi-IN-SwaraNeural" if g == "female" else "hi-IN-MadhurNeural"
+        rate_val = 8 + (index_offset % 3)
+        pitch_val = 6 + (index_offset % 4)
+        return VoiceProfile(voice=voice, rate=f"+{rate_val}%", pitch=f"+{pitch_val}Hz")
+    if g == "female":
+        return VoiceProfile(voice="hi-IN-SwaraNeural", rate="+4%", pitch="+2Hz")
+    return VoiceProfile(voice="hi-IN-MadhurNeural", rate=f"+{3 + (index_offset % 3)}%", pitch=f"{-2 + (index_offset % 3):+d}Hz")
+
+
+def _normalize_character(raw: dict[str, Any], idx: int = 0) -> CastCharacter:
+    name = str(raw.get("name") or f"Character {idx + 1}").strip()
+    role = str(raw.get("role") or "story character").strip()
+    gender_raw = str(raw.get("gender") or "male").strip().lower()
+    gender: Literal["male", "female", "neutral"] = (
+        gender_raw if gender_raw in ALLOWED_GENDERS else "male"  # type: ignore[assignment]
+    )
+    age_raw = str(raw.get("age_group") or "adult").strip().lower()
+    age_group: Literal["kid", "young_adult", "adult", "elder"] = (
+        age_raw if age_raw in ALLOWED_AGE_GROUPS else "adult"  # type: ignore[assignment]
+    )
+    hair_raw = str(raw.get("hair_style") or "").strip().lower()
+    hair_style = hair_raw if hair_raw in ALLOWED_HAIR_STYLES else ALLOWED_HAIR_STYLES[idx % len(ALLOWED_HAIR_STYLES)]
+    acc_raw = str(raw.get("accessory") or "none").strip().lower()
+    accessory: Literal["none", "glasses", "hat", "scarf", "badge", "apron"] = (
+        acc_raw if acc_raw in ALLOWED_ACCESSORIES else "none"  # type: ignore[assignment]
+    )
+    outfit = str(raw.get("outfit_color") or OUTFIT_COLOR_POOL[idx % len(OUTFIT_COLOR_POOL)]).strip()
+    if not re.fullmatch(r"#[0-9A-Fa-f]{6}", outfit):
+        outfit = OUTFIT_COLOR_POOL[idx % len(OUTFIT_COLOR_POOL)]
+    skin = str(raw.get("skin_tone") or SKIN_TONE_POOL[idx % len(SKIN_TONE_POOL)]).strip()
+    if not re.fullmatch(r"#[0-9A-Fa-f]{6}", skin):
+        skin = SKIN_TONE_POOL[idx % len(SKIN_TONE_POOL)]
+    personality = str(raw.get("personality") or "friendly").strip()
+
+    vp_raw = raw.get("voice_profile")
+    if isinstance(vp_raw, dict) and vp_raw.get("voice") in {"hi-IN-MadhurNeural", "hi-IN-SwaraNeural"}:
+        vp = VoiceProfile(
+            voice=str(vp_raw["voice"]),
+            rate=str(vp_raw.get("rate") or "+2%"),
+            pitch=str(vp_raw.get("pitch") or "+0Hz"),
+        )
+    else:
+        vp = assign_voice_profile(gender, age_group, role=role, personality=personality, index_offset=idx)
+
+    return CastCharacter(
+        id=_slugify(str(raw.get("id") or name)),
+        name=name,
+        role=role,
+        gender=gender,
+        age_group=age_group,
+        outfit_color=outfit,
+        skin_tone=skin,
+        hair_style=hair_style,
+        accessory=accessory,
+        personality=personality,
+        voice_profile=vp,
+    )
+
+
+def get_chai_pillar_cast() -> list[dict[str, Any]]:
+    """Return Raju, Vikram, and Seth strictly for `raju_chai_corner`."""
+    return [
+        CastCharacter(
+            id="raju",
+            name="Chaiwala Raju",
+            role="quick-witted tea vendor",
+            gender="male",
+            age_group="young_adult",
+            outfit_color="#F59E0B",
+            skin_tone="#D99A6C",
+            hair_style="short_wavy",
+            accessory="apron",
+            personality="energetic witty",
+            voice_profile=VoiceProfile(voice="hi-IN-MadhurNeural", rate="+8%", pitch="+6Hz"),
+        ).model_dump(),
+        CastCharacter(
+            id="vikram",
+            name="Smart Customer Vikram",
+            role="clever young regular",
+            gender="male",
+            age_group="young_adult",
+            outfit_color="#10B981",
+            skin_tone="#E0AC69",
+            hair_style="spiky",
+            accessory="glasses",
+            personality="clever",
+            voice_profile=VoiceProfile(voice="hi-IN-MadhurNeural", rate="+6%", pitch="+2Hz"),
+        ).model_dump(),
+        CastCharacter(
+            id="seth",
+            name="Shopkeeper Seth",
+            role="stern neighboring shop boss",
+            gender="male",
+            age_group="elder",
+            outfit_color="#EA580C",
+            skin_tone="#C68642",
+            hair_style="bald_sides",
+            accessory="glasses",
+            personality="stern dramatic",
+            voice_profile=VoiceProfile(voice="hi-IN-MadhurNeural", rate="-8%", pitch="-12Hz"),
+        ).model_dump(),
+    ]
+
+
+def build_dynamic_cast(
+    pillar: str,
+    arc_title: str,
+    arc_premise: str,
+    use_gemini: bool = True,
+) -> list[dict[str, Any]]:
+    """Return Raju/Vikram/Seth for `raju_chai_corner`, else generate 3-6 brand-new characters."""
+    if pillar == "raju_chai_corner":
+        return get_chai_pillar_cast()
+
+    if use_gemini and os.getenv("GEMINI_API_KEY", "").strip():
+        prompt = f"""Create a BRAND-NEW diverse cast of 4 original cartoon characters (range 3-6) for a family-safe 10-part Indian story saga.
+Pillar: `{pillar}`
+Series Title: "{arc_title}"
+Premise: "{arc_premise}"
+
+STRICT RULES:
+- NEVER use the names Raju, Vikram, or Seth (those belong strictly to a different series).
+- Vary ages (`kid`, `young_adult`, `adult`, `elder`), genders (`male`, `female`), roles, outfits, skin tones, hair styles, and accessories!
+- Include varied roles (e.g., detective, student, grandmother, inventor, shopkeeper, kid, rival, narrator).
+- Allowed `hair_style`: {', '.join(ALLOWED_HAIR_STYLES)}
+- Allowed `accessory`: {', '.join(ALLOWED_ACCESSORIES)}
+- `outfit_color` and `skin_tone` must be 6-digit hex colors.
+
+Return ONLY valid JSON:
+{{
+  "characters": [
+    {{
+      "name": "Maya",
+      "role": "junior detective",
+      "gender": "female",
+      "age_group": "young_adult",
+      "outfit_color": "#2563EB",
+      "skin_tone": "#E0AC69",
+      "hair_style": "ponytail",
+      "accessory": "badge",
+      "personality": "clever"
+    }}
+  ]
+}}"""
+        try:
+            raw = gemini_generate_content(prompt, model=get_gemini_model())
+            parsed = json.loads(strip_json_fences(raw))
+            clean_chars: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            for idx, item in enumerate(parsed.get("characters", [])[:6]):
+                name = str(item.get("name") or "")
+                if not name or _is_chai_reserved_name(name):
+                    continue
+                norm = _normalize_character(item, idx=idx)
+                if norm.id in seen_ids:
+                    continue
+                seen_ids.add(norm.id)
+                clean_chars.append(norm.model_dump())
+            if len(clean_chars) >= 3:
+                return clean_chars
+        except Exception as exc:
+            print(f"[brain] Dynamic cast Gemini fallback ({exc})")
+
+    # Deterministic pillar-matched diverse fallback cast (ZERO Raju/Vikram/Seth)
+    raw_fb = FALLBACK_CASTS_BY_PILLAR.get(pillar, FALLBACK_CASTS_BY_PILLAR["everyday_twist_fable"])
+    return [_normalize_character(c, idx=i).model_dump() for i, c in enumerate(raw_fb)]
+
+
+def _maybe_expand_arc_cast(
+    active_arc: dict[str, Any],
+    next_ep: int,
+    use_gemini: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Mid-arc cast expansion: introduce 1 new guest/twist character every 2-3 episodes (max 6)."""
+    pillar = str(active_arc.get("pillar") or "everyday_twist_fable")
+    existing = list(active_arc.get("characters") or [])
+
+    # Normalize legacy string-only lists if migrating from v2.2
+    if existing and isinstance(existing[0], str):
+        existing = get_chai_pillar_cast() if pillar == "raju_chai_corner" else build_dynamic_cast(
+            pillar, active_arc.get("title", ""), active_arc.get("premise", ""), use_gemini=use_gemini
+        )
+        active_arc["characters"] = existing
+
+    # Never expand chai trio into other characters automatically, and cap at 6
+    if pillar == "raju_chai_corner" or next_ep < 2 or len(existing) >= 6:
+        return existing, None
+
+    # Trigger every 2-3 episodes (Ep 3, 5, 7, 9 or Ep 2 if cast <= 3)
+    should_expand = (next_ep in (3, 5, 7, 9)) or (next_ep == 2 and len(existing) <= 3)
+    if not should_expand:
+        return existing, None
+
+    existing_names = {str(c.get("name", "")).lower() for c in existing if isinstance(c, dict)}
+    existing_ids = {str(c.get("id", "")).lower() for c in existing if isinstance(c, dict)}
+    guest: dict[str, Any] | None = None
+
+    if use_gemini and os.getenv("GEMINI_API_KEY", "").strip():
+        prompt = f"""Introduce 1 brand-new guest/twist cartoon character for Episode {next_ep} of "{active_arc.get('title')}" ({pillar}).
+Existing cast names (do NOT repeat, and NEVER use Raju, Vikram, or Seth): {sorted(existing_names)}.
+Allowed `hair_style`: {', '.join(ALLOWED_HAIR_STYLES)}
+Allowed `accessory`: {', '.join(ALLOWED_ACCESSORIES)}
+
+Return ONLY valid JSON:
+{{
+  "name": "Unique name",
+  "role": "twist role",
+  "gender": "male or female",
+  "age_group": "kid|young_adult|adult|elder",
+  "outfit_color": "#hex",
+  "skin_tone": "#hex",
+  "hair_style": "one allowed style",
+  "accessory": "one allowed accessory",
+  "personality": "1 word"
+}}"""
+        try:
+            raw = gemini_generate_content(prompt, model=get_gemini_model())
+            cand = json.loads(strip_json_fences(raw))
+            if cand.get("name") and not _is_chai_reserved_name(cand["name"]):
+                norm = _normalize_character(cand, idx=len(existing))
+                if norm.id not in existing_ids and norm.name.lower() not in existing_names:
+                    guest = norm.model_dump()
+        except Exception:
+            guest = None
+
+    if not guest:
+        for raw_g in FALLBACK_GUEST_POOL:
+            norm = _normalize_character(raw_g, idx=len(existing))
+            if norm.id not in existing_ids and norm.name.lower() not in existing_names:
+                guest = norm.model_dump()
+                break
+
+    if guest:
+        existing.append(guest)
+        active_arc["characters"] = existing
+        print(f"[brain] Mid-arc cast expansion (Ep {next_ep}): added guest '{guest['name']}' ({guest['role']})")
+    return existing, guest
 
 
 def _tokenize(text: str) -> set[str]:
@@ -252,7 +595,6 @@ def _choose_weighted_pillar(
     pillars: list[tuple[str, float]],
     blocked_pillars: list[str],
 ) -> str:
-    """Pick a pillar strictly NOT used in the last 2 arcs/runs using configured weights."""
     blocked = set(blocked_pillars[:2])
     eligible = [(pid, w) for pid, w in pillars if pid not in blocked]
     if not eligible:
@@ -297,16 +639,12 @@ def _load_analytics_hint() -> str:
         return "Analytics snapshot unreadable."
 
 
-def _stage1_sparks_offline(
-    chosen_pillar: str,
-    trends: list[dict[str, Any]],
-    lessons: dict[str, Any],
-) -> list[str]:
+def _stage1_sparks_offline(chosen_pillar: str, trends: list[dict[str, Any]]) -> list[str]:
     fb_title, fb_premise, _ = FALLBACK_BY_PILLAR.get(chosen_pillar, FALLBACK_BY_PILLAR["everyday_twist_fable"])
     sparks = [
         f"{fb_title}: {fb_premise}",
         f"Spin-off twist inside {chosen_pillar}: a quiet clue everyone missed in the first 5 seconds.",
-        f"Cross-generational angle: a grandparent teaches a clever shortcut that beats modern tech.",
+        "Cross-generational angle: a grandparent teaches a clever shortcut that beats modern tech.",
     ]
     for t in trends[:2]:
         sparks.append(f"Trend-inspired ({t.get('trend_angle', 'riding_trend')}): {t.get('title')} reimagined for all ages.")
@@ -322,18 +660,17 @@ def _stage1_generate_sparks(
     analytics_hint: str,
     recent_topics: list[str],
 ) -> list[str]:
-    """Stage 1 (Spark): brainstorm 5 raw curiosity/tension sparks before filtering."""
     if not os.getenv("GEMINI_API_KEY", "").strip():
-        return _stage1_sparks_offline(chosen_pillar, trends, lessons)
+        return _stage1_sparks_offline(chosen_pillar, trends)
 
     arc_context = (
         f"ACTIVE SAGA: '{active_arc['title']}' (Ep {active_arc['episode_number']}/{active_arc['total_episodes']}). "
         f"Open loops: {active_arc.get('open_loops', [])}. Recap: {active_arc.get('recap_summary', '')}"
         if active_arc
-        else f"NO active saga — starting a brand-new 10-part saga in pillar `{chosen_pillar}`."
+        else f"NO active saga - starting a brand-new 10-part saga in pillar `{chosen_pillar}`."
     )
-    prompt = f"""STAGE 1 — RAW CREATIVE SPARKS for "{cfg.channel_name}" ({cfg.channel_handle}).
-Audience: {cfg.audience_profile} (kids, teens, parents, grandparents — zero profanity/dark themes).
+    prompt = f"""STAGE 1 - RAW CREATIVE SPARKS for "{cfg.channel_name}" ({cfg.channel_handle}).
+Audience: {cfg.audience_profile} (kids, teens, parents, grandparents - zero profanity/dark themes).
 {arc_context}
 Winner DNA: {json.dumps(lessons.get('winner_dna', {}))}
 Weak criteria to fix: {json.dumps(lessons.get('lowest_scoring_criteria', {}))}
@@ -352,7 +689,7 @@ Return ONLY valid JSON: {{"sparks": ["spark 1", "spark 2", "spark 3", "spark 4",
             return sparks
     except Exception as exc:
         print(f"[brain] Stage 1 spark fallback: {exc}")
-    return _stage1_sparks_offline(chosen_pillar, trends, lessons)
+    return _stage1_sparks_offline(chosen_pillar, trends)
 
 
 def _ensure_new_arc_in_store(
@@ -361,6 +698,7 @@ def _ensure_new_arc_in_store(
     title: str,
     premise: str,
     pillar: str,
+    characters: list[dict[str, Any]],
     open_loops: list[str],
     recap_summary: str,
 ) -> dict[str, Any]:
@@ -369,8 +707,8 @@ def _ensure_new_arc_in_store(
         "title": title,
         "premise": premise,
         "pillar": pillar,
-        "characters": ["raju", "vikram", "seth"],
-        "episode_number": 0,  # judge.py advances to 1 once Episode 1 is scored & approved
+        "characters": characters,
+        "episode_number": 0,
         "total_episodes": TOTAL_ARC_EPISODES,
         "open_loops": open_loops[:4],
         "recap_summary": recap_summary,
@@ -394,6 +732,7 @@ def _fallback_brief(
     lessons: dict[str, Any],
     arcs_data: dict[str, Any],
 ) -> BrainBrief:
+    guest_char: dict[str, Any] | None = None
     if active_arc:
         arc_id = active_arc["arc_id"]
         arc_title = active_arc["title"]
@@ -401,15 +740,13 @@ def _fallback_brief(
         open_loops = list(active_arc.get("open_loops", []))
         loop_to_resolve = open_loops[0] if open_loops else "Reveal a hidden clue from last episode"
         recap_summary = active_arc.get("recap_summary") or arc_premise
+        cast_chars, guest_char = _maybe_expand_arc_cast(active_arc, next_ep, use_gemini=False)
+        arcs_data["active_arc"] = active_arc
+        save_story_arcs(arcs_data)
         topic = explicit_topic.strip() if (explicit_topic and explicit_topic.strip()) else f"{arc_title}: Episode {next_ep} Twist"
-        recap_hook = (
-            f"Pichle part mein {recap_summary[:65]} — ab dekho naya twist!"
-            if next_ep > 1
-            else ""
-        )
+        recap_hook = f"Pichle part mein {recap_summary[:65]} - ab dekho naya twist!" if next_ep > 1 else ""
         angle = f"Advances {arc_title} to Part {next_ep}/{TOTAL_ARC_EPISODES} while staying 100% enjoyable standalone."
         source = "explicit" if (explicit_topic and explicit_topic.strip()) else "saga_continuation"
-        trend_angle = "new_trend_format"
     else:
         fb_title, fb_premise, fb_loops = FALLBACK_BY_PILLAR.get(
             chosen_pillar, FALLBACK_BY_PILLAR["everyday_twist_fable"]
@@ -422,15 +759,15 @@ def _fallback_brief(
         recap_summary = fb_premise
         recap_hook = ""
         topic = arc_title
-        angle = f"Launches a fresh 10-part all-ages saga in pillar '{chosen_pillar}'."
+        cast_chars = build_dynamic_cast(chosen_pillar, arc_title, arc_premise, use_gemini=False)
+        angle = f"Launches a fresh 10-part all-ages saga in pillar '{chosen_pillar}' with a brand-new dynamic cast."
         source = "explicit" if (explicit_topic and explicit_topic.strip()) else "saga_launch_fallback"
-        trend_angle = "new_trend_format"
-        _ensure_new_arc_in_store(arcs_data, arc_id, arc_title, arc_premise, chosen_pillar, open_loops, recap_summary)
+        _ensure_new_arc_in_store(arcs_data, arc_id, arc_title, arc_premise, chosen_pillar, cast_chars, open_loops, recap_summary)
 
     return BrainBrief(
         topic=topic,
         angle=angle,
-        trend_angle=trend_angle,
+        trend_angle="new_trend_format",
         format_mode=chosen_pillar,
         content_pillar=chosen_pillar,
         audience_profile=cfg.audience_profile,
@@ -445,11 +782,14 @@ def _fallback_brief(
         recap_summary=recap_summary,
         standalone_recap_hook=recap_hook,
         sparks=sparks,
+        cast_characters=cast_chars,
+        new_guest_character=guest_char,
+        featured_characters=[c["id"] for c in cast_chars],
         avoid_topics=recent_topics[:10],
         avoid_formats=blocked_pillars[:2],
         retired_hooks=lessons.get("retired_hooks", [])[-8:],
         lessons_applied=[
-            f"Two-stage Brain selected [{chosen_pillar}] Part {next_ep}/{TOTAL_ARC_EPISODES}.",
+            f"Two-stage Brain selected [{chosen_pillar}] Part {next_ep}/{TOTAL_ARC_EPISODES} with {len(cast_chars)} cast members.",
             "Enforced universal all-ages family-safe tone & 95-125s pacing.",
         ],
         take_directives={
@@ -469,7 +809,7 @@ def select_brief(
     cfg: ChannelConfig | None = None,
     run_id: str | None = None,
 ) -> BrainBrief:
-    """Run v2.2 two-stage Brain (Stage 1 Sparks -> Stage 2 Taste Filter & 10-Part Saga Decision)."""
+    """Run v5.0 two-stage Brain (Sparks -> Taste Filter -> 10-Part Saga & Dynamic Cast)."""
     cfg = cfg or load_channel_config()
     story_bible = load_story_bible()
     formats_cfg = story_bible.get("formats", {})
@@ -481,7 +821,6 @@ def select_brief(
     trends = _load_trends_summary()
     analytics_hint = _load_analytics_hint()
 
-    # Check if an active saga still has episodes left (< 10)
     active_arc = arcs_data.get("active_arc")
     if active_arc and (
         active_arc.get("status") != "active"
@@ -501,15 +840,9 @@ def select_brief(
         chosen_pillar = _choose_weighted_pillar(pillars, blocked_pillars)
         next_ep = 1
 
-    emit_event(
-        "brain",
-        "started",
-        f"Stage 1 Spark -> [{chosen_pillar}] Part {next_ep}/{TOTAL_ARC_EPISODES}",
-        run_id=run_id,
-    )
+    emit_event("brain", "started", f"Stage 1 Spark -> [{chosen_pillar}] Part {next_ep}/{TOTAL_ARC_EPISODES}", run_id=run_id)
 
-    # STAGE 1: Generate 5 raw curiosity/tension sparks
-    sparks = _stage1_sparks_offline(chosen_pillar, trends, lessons)
+    sparks = _stage1_sparks_offline(chosen_pillar, trends)
     if os.getenv("GEMINI_API_KEY", "").strip():
         sparks = _stage1_generate_sparks(cfg, chosen_pillar, active_arc, trends, lessons, analytics_hint, recent_topics)
 
@@ -517,10 +850,14 @@ def select_brief(
         brief = _fallback_brief(
             topic, active_arc, next_ep, chosen_pillar, recent_topics, blocked_pillars, sparks, cfg, lessons, arcs_data
         )
-        emit_event("brain", "completed", f"Brief ready [{brief.content_pillar}] Ep {brief.episode_number}/{brief.total_episodes}: '{brief.topic}'", run_id=run_id)
+        emit_event(
+            "brain",
+            "completed",
+            f"[{brief.content_pillar}] Part {brief.episode_number}/{brief.total_episodes}: '{brief.topic}' ({len(brief.cast_characters)} cast)",
+            run_id=run_id,
+        )
         return brief
 
-    # STAGE 2: Taste Filter & Arc Decision
     if active_arc:
         arc_instruction = (
             f"CONTINUE ACTIVE 10-PART SAGA:\n"
@@ -532,11 +869,7 @@ def select_brief(
             f"- open_loops: {json.dumps(active_arc.get('open_loops', []))}\n"
             f"- recap_summary: {active_arc.get('recap_summary', '')}\n"
             f"REQUIREMENTS: Resolve 1 open loop, introduce a fresh mini-twist, end with a forward cliffhanger (unless Ep 10 finale!). "
-            + (
-                "Because this is Episode 2..10, write a punchy 3-second `standalone_recap_hook` so a brand-new viewer immediately understands."
-                if next_ep > 1
-                else ""
-            )
+            + ("Write a punchy 3-second `standalone_recap_hook` for brand-new viewers." if next_ep > 1 else "")
         )
     else:
         arc_instruction = (
@@ -547,13 +880,13 @@ def select_brief(
 
     topic_rule = f'Respect explicit topic premise: "{topic.strip()}".' if (topic and topic.strip()) else "Use the best Stage-1 spark."
 
-    prompt = f"""STAGE 2 — TASTE FILTER & ARC DECISION for "{cfg.channel_name}" ({cfg.channel_handle}).
-AUDIENCE: `{cfg.audience_profile}` (clear simple Hindi/Hinglish/English, ZERO profanity/dark/mature themes, all generations).
+    prompt = f"""STAGE 2 - TASTE FILTER & ARC DECISION for "{cfg.channel_name}" ({cfg.channel_handle}).
+AUDIENCE: `{cfg.audience_profile}` (clear simple Hindi/Hinglish/English, ZERO profanity/dark/mature themes).
 Stage 1 Sparks: {json.dumps(sparks)}
 {arc_instruction}
 {topic_rule}
 Winner DNA: {json.dumps(lessons.get('winner_dna', {}))}
-Retired hooks (DO NOT reuse): {json.dumps(lessons.get('retired_hooks', [])[-6:])}
+Retired hooks: {json.dumps(lessons.get('retired_hooks', [])[-6:])}
 Recent topics to AVOID: {json.dumps(recent_topics[:10])}
 
 Return ONLY valid JSON:
@@ -572,8 +905,8 @@ Return ONLY valid JSON:
   "target_word_count": 265,
   "lessons_applied": ["1-2 concrete improvements applied from winner_dna"],
   "take_directives": {{
-    "proven_format": "1-sentence brief for Take 1 (proven hook + ~45s re-hook + payoff)",
-    "perspective_twist": "1-sentence brief for Take 2 (alternate POV of same episode)",
+    "proven_format": "1-sentence brief for Take 1",
+    "perspective_twist": "1-sentence brief for Take 2",
     "experimental_wildcard": "1-sentence BOLD experimental brief for Take 3"
   }}
 }}"""
@@ -585,10 +918,21 @@ Return ONLY valid JSON:
         arc_title = (active_arc["title"] if active_arc else str(parsed.get("arc_title") or parsed.get("topic") or "New Saga")).strip()
         arc_premise = (active_arc["premise"] if active_arc else str(parsed.get("arc_premise") or parsed.get("angle") or "")).strip()
         open_loops = [str(x).strip() for x in (parsed.get("open_loops") or []) if str(x).strip()][:4]
+        guest_char: dict[str, Any] | None = None
 
-        if not active_arc:
+        if active_arc:
+            cast_chars, guest_char = _maybe_expand_arc_cast(active_arc, next_ep, use_gemini=True)
+            arcs_data["active_arc"] = active_arc
+            save_story_arcs(arcs_data)
+        else:
+            cast_chars = build_dynamic_cast(chosen_pillar, arc_title, arc_premise, use_gemini=True)
             _ensure_new_arc_in_store(
-                arcs_data, arc_id, arc_title, arc_premise, chosen_pillar,
+                arcs_data,
+                arc_id,
+                arc_title,
+                arc_premise,
+                chosen_pillar,
+                cast_chars,
                 open_loops or ["What happens next in Episode 2?"],
                 str(parsed.get("recap_summary") or arc_premise),
             )
@@ -611,6 +955,9 @@ Return ONLY valid JSON:
             recap_summary=str(parsed.get("recap_summary") or arc_premise),
             standalone_recap_hook=str(parsed.get("standalone_recap_hook") or ""),
             sparks=sparks,
+            cast_characters=cast_chars,
+            new_guest_character=guest_char,
+            featured_characters=[c["id"] for c in cast_chars],
             target_duration_sec=max(95, min(125, int(parsed.get("target_duration_sec") or 105))),
             target_scene_count=max(10, min(14, int(parsed.get("target_scene_count") or 12))),
             target_word_count=max(230, min(300, int(parsed.get("target_word_count") or 265))),
@@ -621,7 +968,6 @@ Return ONLY valid JSON:
             take_directives=dict(parsed.get("take_directives") or {}),
         )
         if not active_arc and not (topic and topic.strip()) and _is_too_similar(brief.topic, recent_topics):
-            print(f"[brain] Topic '{brief.topic}' too similar to recent runs; switching to fresh fallback.")
             brief = _fallback_brief(
                 None, None, 1, chosen_pillar, recent_topics, blocked_pillars, sparks, cfg, lessons, arcs_data
             )
@@ -629,11 +975,14 @@ Return ONLY valid JSON:
         emit_event(
             "brain",
             "completed",
-            f"[{brief.content_pillar}] Part {brief.episode_number}/{brief.total_episodes}: '{brief.topic}'",
+            f"[{brief.content_pillar}] Part {brief.episode_number}/{brief.total_episodes}: '{brief.topic}' ({len(brief.cast_characters)} cast)",
             run_id=run_id,
             meta={"arc_id": brief.arc_id, "episode_number": brief.episode_number, "pillar": brief.content_pillar},
         )
-        print(f"[brain] Ready: [{brief.content_pillar}] '{brief.arc_title}' Part {brief.episode_number}/{brief.total_episodes} -> '{brief.topic}'")
+        print(
+            f"[brain] Ready: [{brief.content_pillar}] '{brief.arc_title}' "
+            f"Part {brief.episode_number}/{brief.total_episodes} | cast={[c['name'] for c in brief.cast_characters]}"
+        )
         return brief
     except Exception as exc:
         print(f"[brain] Stage 2 fallback ({exc})")
@@ -647,7 +996,7 @@ Return ONLY valid JSON:
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Run v2.2 two-stage Brain & 10-part saga planner.")
+    parser = argparse.ArgumentParser(description="Run v5.0 two-stage Brain & Dynamic Cast generator.")
     parser.add_argument("--topic", type=str, default=None)
     args = parser.parse_args()
     print(select_brief(topic=args.topic).model_dump_json(indent=2))
