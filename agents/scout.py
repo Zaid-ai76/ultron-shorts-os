@@ -42,16 +42,17 @@ STORY_BOOST_KEYWORDS = {
     "challenge", "price", "rule", "myth", "fact", "debate", "what if", "future",
 }
 
-# Original recurring formats spanning ALL 5 universes ("new_trend_format")
+# Original recurring formats spanning ALL 6 all-ages pillars ("new_trend_format")
 NEW_TREND_FORMATS = [
-    ("Ek Cup Chai Challenge: 100 Rupee Smart Test", "raju_chai_corner"),
-    ("Lost Wallet Test: Stranger Returned It With A Twist", "twist_micro_drama"),
-    ("5 Everyday Health & Tech Myths Indians Still Believe", "myth_vs_reality"),
-    ("Office Salary vs Small Business: Who Really Wins?", "street_debate"),
-    ("What If Everyone Could See Your Net Worth Above Your Head?", "what_if_scenario"),
-    ("Midnight Auto Ride That Changed One Student's Life", "twist_micro_drama"),
-    ("Phone Battery 100% Overnight: Myth vs Reality", "myth_vs_reality"),
+    ("The Borrowed Umbrella That Saved Two Families", "everyday_twist_fable"),
+    ("What If Everyone's Kindness Score Floated Above Them?", "what_if_scenario"),
     ("What If Internet Disappeared For 7 Days In India?", "what_if_scenario"),
+    ("How One Simple Paperclip Changed Every Office Forever", "micro_documentary"),
+    ("Why Do Railway Clocks All Look Identical Worldwide?", "micro_documentary"),
+    ("The Missing Train Ticket: Can You Spot The Clue?", "clue_mystery_riddle"),
+    ("Three Footprints On A Wet Terrace: Detective Riddle", "clue_mystery_riddle"),
+    ("The Grandpa Who Left A Note In Every Library Book", "heartwarming_moment"),
+    ("Ek Cup Chai Challenge: 100 Rupee Smart Test", "raju_chai_corner"),
 ]
 
 
@@ -64,13 +65,15 @@ def _infer_format_mode(title: str) -> str:
     low = title.lower()
     if any(k in low for k in ("what if", "future", "ai ", "space", "2050", "disappear", "robot")):
         return "what_if_scenario"
-    if any(k in low for k in ("myth", "fact", "truth", "real", "fake", "secret", "science")):
-        return "myth_vs_reality"
-    if any(k in low for k in ("vs", "debate", "better", "who wins", "should", "wrong")):
-        return "street_debate"
+    if any(k in low for k in ("how ", "why ", "history", "origin", "invent", "fact", "science", "secret")):
+        return "micro_documentary"
+    if any(k in low for k in ("mystery", "riddle", "clue", "missing", "spot", "detective", "solve")):
+        return "clue_mystery_riddle"
+    if any(k in low for k in ("kind", "grandpa", "family", "smile", "help", "saved", "heart", "mom", "dad")):
+        return "heartwarming_moment"
     if any(k in low for k in ("chai", "tea", "seth", "raju", "stall", "biscuit")):
         return "raju_chai_corner"
-    return "twist_micro_drama"
+    return "everyday_twist_fable"
 
 
 def _score_candidate(title: str, source: str, trend_angle: str) -> int:

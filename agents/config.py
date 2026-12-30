@@ -23,6 +23,7 @@ ANALYTICS_SNAPSHOT_PATH = OUTPUT_DIR / "analytics_snapshot.json"
 AGENT_LOGS_PATH = OUTPUT_DIR / "agent_logs.json"
 TRENDS_PATH = OUTPUT_DIR / "trends.json"
 LESSONS_LEARNED_PATH = OUTPUT_DIR / "lessons_learned.json"
+STORY_ARCS_PATH = OUTPUT_DIR / "story_arcs.json"
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DAILY_YOUTUBE_QUOTA_LIMIT = 10_000
@@ -51,7 +52,8 @@ class ChannelConfig(BaseModel):
     auto_publish: bool = False
     default_privacy: str = "private"
     aspect_ratio: str = "1080x1920"
-    max_duration_sec: int = Field(default=60, ge=10, le=180)
+    min_duration_sec: int = Field(default=90, ge=10, le=180)
+    max_duration_sec: int = Field(default=180, ge=30, le=180)
     allow_trading: bool = False
     allow_calls: bool = False
     allow_calendar: bool = False
@@ -198,6 +200,34 @@ def load_story_bible(path: Path = STORY_BIBLE_PATH) -> dict[str, Any]:
             f"Missing story bible at {path}. Expected story_bible.json in repo root."
         )
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def load_story_arcs(path: Path = STORY_ARCS_PATH) -> dict[str, Any]:
+    """Load output/story_arcs.json managing active 10-part saga & completed arcs."""
+    defaults: dict[str, Any] = {
+        "updated_at": utc_now_iso(),
+        "active_arc": None,
+        "completed_arcs": [],
+    }
+    if not path.exists():
+        return defaults
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            return defaults
+        loaded.setdefault("active_arc", None)
+        loaded.setdefault("completed_arcs", [])
+        return loaded
+    except Exception:
+        return defaults
+
+
+def save_story_arcs(data: dict[str, Any], path: Path = STORY_ARCS_PATH) -> dict[str, Any]:
+    """Persist output/story_arcs.json cleanly."""
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    data["updated_at"] = utc_now_iso()
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return data
 
 
 def build_youtube_service() -> Any:

@@ -117,10 +117,33 @@ def _pick_story_package(
         for idx, (style_id, desc) in enumerate(TAKE_STYLES[: cfg.takes_per_short])
     )
     resolved_topic = (topic or "").strip() or str((brief or {}).get("topic", "")).strip()
-    format_mode = str((brief or {}).get("format_mode") or "twist_micro_drama").strip()
+    format_mode = str((brief or {}).get("content_pillar") or (brief or {}).get("format_mode") or "everyday_twist_fable").strip()
     format_info = story_bible.get("formats", {}).get(format_mode, {})
     format_label = format_info.get("label", format_mode)
     format_desc = format_info.get("description", "Engaging original 2D animated Hindi/Hinglish Short.")
+    arc_title = str((brief or {}).get("arc_title") or "").strip()
+    ep_num = int((brief or {}).get("episode_number") or 0)
+    total_eps = int((brief or {}).get("total_episodes") or 10)
+    recap = str((brief or {}).get("recap_summary") or "").strip()
+    loop_to_resolve = str((brief or {}).get("loop_to_resolve") or "").strip()
+    recap_hook = str((brief or {}).get("standalone_recap_hook") or "").strip()
+    saga_block = ""
+    if arc_title and ep_num > 0:
+        saga_block = (
+            f"\n10-PART SAGA CONTEXT:\n"
+            f"- Series: '{arc_title}' (Part {ep_num}/{total_eps})\n"
+            f"- Recap: {recap}\n"
+            + (f"- Open loop to resolve this episode: {loop_to_resolve}\n" if loop_to_resolve else "")
+            + (
+                f"- STANDALONE COLD-OPEN RULE (Ep 2..10): Start Scene 1 with a punchy 3-second recap hook (inspiration: '{recap_hook}') so a brand-new viewer enjoys this Short alone, deliver a mini-payoff, and close with a forward cliffhanger!\n"
+                if ep_num > 1 and ep_num < total_eps
+                else (
+                    "- SERIES FINALE (Ep 10/10): Resolve the remaining mystery warmly with a big satisfying payoff!\n"
+                    if ep_num >= total_eps
+                    else "- SERIES PREMIERE (Ep 1/10): Hook viewers instantly, give a complete mini-payoff, and leave 1 exciting cliffhanger!\n"
+                )
+            )
+        )
     topic_instruction = (
         f'Build all 3 takes around this exact topic/premise: "{resolved_topic}".'
         if resolved_topic
@@ -136,9 +159,10 @@ def _pick_story_package(
     )
 
     prompt = f"""You are the head cartoon writer for YouTube Shorts channel "{cfg.channel_name}" ({cfg.channel_handle}).
-FORMAT MODE: `{format_mode}` ({format_label}) — {format_desc}
+AUDIENCE: {cfg.audience_profile} (clear simple Hindi/Hinglish/English, ALL AGES, zero profanity/dark themes).
+CONTENT PILLAR / FORMAT MODE: `{format_mode}` ({format_label}) — {format_desc}
 {topic_instruction}
-
+{saga_block}
 CHARACTERS (use Raju/Vikram/Seth naturally when fitting the format; for non-chai formats, treat them as versatile recurring actors or narrators — do NOT force a tea stall setting if format is NOT `raju_chai_corner`):
 {chars_summary}
 {lessons_block}
@@ -654,6 +678,8 @@ def _render_illustrated_fallback_frame(
     height: int,
     out_png: Path,
     format_mode: str = "raju_chai_corner",
+    episode_number: int | None = None,
+    total_episodes: int = 10,
 ) -> str:
     """Draw a rich 9:16 2D scene card adapted to format_mode (no tea stall on non-chai formats)."""
     palette = story_bible.get("visual_style", {}).get("palette", {})
@@ -768,6 +794,11 @@ def _render_illustrated_fallback_frame(
         draw.rounded_rectangle([width // 2 - 195, 364, width // 2 + 195, 422], radius=29, fill=cream, outline=ink, width=5)
         draw.text((width // 2, 393), expr_label, font=_load_font(27, bold=True), fill=ink, anchor="mm")
 
+    # Top-corner Series Badge (e.g., PART 3/10) when part of a 10-part saga
+    if episode_number and episode_number > 0:
+        draw.rounded_rectangle([width - 252, 166, width - 38, 232], radius=33, fill=terracotta, outline=cream, width=4)
+        draw.text((width - 145, 199), f"PART {episode_number}/{total_episodes}", font=_load_font(28, bold=True), fill=cream, anchor="mm")
+
     # Footer label reflects the active format universe
     footer_label = story_bible.get("formats", {}).get(format_mode, {}).get("label", "CLIPS OF STORY").upper()
     short_topic = textwrap.shorten(topic, width=32, placeholder="...")
@@ -787,6 +818,8 @@ def _generate_scene_frame(
     out_png: Path,
     image_state: dict[str, Any],
     format_mode: str = "raju_chai_corner",
+    episode_number: int | None = None,
+    total_episodes: int = 10,
 ) -> str:
     """Use format-aware Pillow 2D scenes by default; only call Gemini image gen if ENABLE_IMAGE_GEN=true."""
     if not image_state.get("disabled"):
@@ -803,7 +836,16 @@ def _generate_scene_frame(
             return source
 
     return _render_illustrated_fallback_frame(
-        beat, total_scenes, topic, story_bible, width, height, out_png, format_mode=format_mode
+        beat,
+        total_scenes,
+        topic,
+        story_bible,
+        width,
+        height,
+        out_png,
+        format_mode=format_mode,
+        episode_number=episode_number,
+        total_episodes=total_episodes,
     )
 
 
@@ -1060,7 +1102,9 @@ def create_shorts_run(
     run_dir.mkdir(parents=True, exist_ok=True)
 
     # Skip deprecated Imagen calls unless ENABLE_IMAGE_GEN=true
-    format_mode = str((brief or {}).get("format_mode") or "twist_micro_drama").strip()
+    format_mode = str((brief or {}).get("content_pillar") or (brief or {}).get("format_mode") or "everyday_twist_fable").strip()
+    episode_number = int((brief or {}).get("episode_number") or 0) or None
+    total_episodes = int((brief or {}).get("total_episodes") or 10)
     image_state: dict[str, Any] = {"disabled": not is_image_gen_enabled(), "warned": False}
     takes_meta: list[dict[str, Any]] = []
 
@@ -1110,6 +1154,7 @@ def create_shorts_run(
                 beat=beat, total_scenes=len(take.scenes), topic=pkg.topic,
                 story_bible=story_bible, width=width, height=height,
                 out_png=frame_png, image_state=image_state, format_mode=format_mode,
+                episode_number=episode_number, total_episodes=total_episodes,
             )
             frame_sources.append(src)
 
@@ -1174,6 +1219,13 @@ def create_shorts_run(
         "visual_mode": visual_mode,
         "format_mode": format_mode,
         "content_pillar": format_mode,
+        "pillar": format_mode,
+        "arc_id": (brief or {}).get("arc_id"),
+        "arc_title": (brief or {}).get("arc_title"),
+        "episode_number": episode_number,
+        "total_episodes": total_episodes if episode_number else None,
+        "recap_summary": (brief or {}).get("recap_summary"),
+        "open_loops": (brief or {}).get("open_loops", []),
         "audience_profile": cfg.audience_profile,
         "story_bible_version": story_bible.get("bible_version", "1.0"),
         "topic": pkg.topic,

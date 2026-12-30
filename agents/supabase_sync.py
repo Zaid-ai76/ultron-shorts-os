@@ -185,6 +185,10 @@ def sync_run_to_supabase(run_dir: Path | str, upload_media: bool = True) -> bool
         "topic": meta.get("topic") or (decision or {}).get("topic") or run_id,
         "angle": meta.get("angle"),
         "visual_mode": meta.get("visual_mode", "animated_story"),
+        "format_mode": meta.get("format_mode") or meta.get("content_pillar"),
+        "pillar": meta.get("content_pillar") or meta.get("pillar") or meta.get("format_mode"),
+        "arc_id": meta.get("arc_id") or (decision or {}).get("arc_id"),
+        "episode_number": meta.get("episode_number") or (decision or {}).get("episode_number"),
         "status": status,
         "winner": (decision or {}).get("winner") or meta.get("winner"),
         "winner_score": (decision or {}).get("winner_score"),
@@ -202,7 +206,7 @@ def sync_run_to_supabase(run_dir: Path | str, upload_media: bool = True) -> bool
             endpoint,
             headers=_headers(service_key, prefer="resolution=merge-duplicates,return=minimal"),
             row=row,
-            optional_cols=("angle", "visual_mode", "meta"),
+            optional_cols=("angle", "visual_mode", "format_mode", "pillar", "arc_id", "episode_number", "meta"),
             timeout=15,
         )
         if not resp.ok:

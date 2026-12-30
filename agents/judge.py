@@ -1,4 +1,13 @@
-"""Judge Agent v2.0: stricter Monetization & Originality Gate + self-learning lessons writer."""
+"""Judge Agent v2.2: Full Quality, Standalone Clarity, Arc Progression, All-Ages & Novelty Gate.
+
+- Scores: `hook`, `twist_payoff`, `visual_story_clarity`, `caption_readability`,
+  `originality_safety`, plus `standalone_clarity`, `arc_progression`,
+  `all_ages_appeal`, and `novelty_check`.
+- Enforces Duration (`90-180s`) and Copyright/Monetization Safety gates.
+- Updates `output/lessons_learned.json` (`winner_dna`, `winning_formats`,
+  `retired_hooks`, `mutation_queue`) AND `output/story_arcs.json` (`recap_summary`,
+  `open_loops`, episode progression, completing the arc after episode 10).
+"""
 
 from __future__ import annotations
 
@@ -15,6 +24,8 @@ from agents.config import (
     gemini_generate_content,
     get_gemini_model,
     get_latest_run_dir,
+    load_story_arcs,
+    save_story_arcs,
     strip_json_fences,
     utc_now_iso,
 )
@@ -22,17 +33,19 @@ from agents.creator import probe_media_duration
 from agents.telemetry import emit_event
 
 CARTOON_WEIGHTS = {
-    "hook": 0.30,
-    "twist_payoff": 0.25,
-    "visual_story_clarity": 0.15,
-    "caption_readability": 0.15,
+    "hook": 0.25,
+    "twist_payoff": 0.20,
+    "visual_story_clarity": 0.12,
+    "caption_readability": 0.12,
     "originality_safety": 0.15,
+    "standalone_clarity": 0.08,
+    "arc_progression": 0.08,
 }
 
 RISKY_COPYRIGHT_TERMS = {
     "bollywood song", "movie song", "copyrighted", "background song",
     "watermark", "t-series", "netflix", "disney", "doraemon", "shinchan",
-    "chhota bheem", "tmc", "taarak mehta",
+    "chhota bheem", "taarak mehta",
 }
 
 
@@ -43,14 +56,16 @@ class TakeScore(BaseModel):
     visual_story_clarity: int = Field(ge=0, le=100)
     caption_readability: int = Field(ge=0, le=100)
     originality_safety: int = Field(ge=0, le=100)
+    standalone_clarity: int = Field(default=85, ge=0, le=100)
+    arc_progression: int = Field(default=85, ge=0, le=100)
+    all_ages_appeal: int = Field(default=90, ge=0, le=100)
+    novelty_check: int = Field(default=90, ge=0, le=100)
     # Backward-compatible mirrors for dashboard/
     retention_pacing: int = Field(default=0, ge=0, le=100)
     visual_match: int = Field(default=0, ge=0, le=100)
     duration_sec: float = 0.0
     duration_ok: bool = True
     copyright_safe: bool = True
-    all_ages_appeal: int = Field(default=90, ge=0, le=100)
-    novelty_check: int = Field(default=90, ge=0, le=100)
     safety_notes: str = "OK"
     total_score: float = Field(ge=0, le=100)
     critique: str
@@ -61,6 +76,8 @@ class JudgeDecision(BaseModel):
     reason: str
     lesson_takeaway: str = ""
     spin_off_idea: str = ""
+    updated_recap_summary: str = ""
+    new_open_loop: str = ""
     scores: list[TakeScore]
 
 
@@ -71,6 +88,8 @@ def _weighted_total(score: TakeScore, novelty_penalty: float = 0.0) -> float:
         + score.visual_story_clarity * CARTOON_WEIGHTS["visual_story_clarity"]
         + score.caption_readability * CARTOON_WEIGHTS["caption_readability"]
         + score.originality_safety * CARTOON_WEIGHTS["originality_safety"]
+        + score.standalone_clarity * CARTOON_WEIGHTS["standalone_clarity"]
+        + score.arc_progression * CARTOON_WEIGHTS["arc_progression"]
     )
     if not score.duration_ok:
         base -= 12.0
@@ -89,15 +108,60 @@ def _check_local_safety(narration: str) -> tuple[bool, str]:
     return True, "Original script & copyright-safe audio verified"
 
 
+def _advance_story_arc(decision: dict[str, Any], meta: dict[str, Any]) -> None:
+    """Commit episode completion into output/story_arcs.json after judging succeeds."""
+    arc_id = meta.get("arc_id")
+    ep_num = meta.get("episode_number")
+    if not arc_id or not ep_num:
+        return
+
+    arcs = load_story_arcs()
+    active = arcs.get("active_arc")
+    if not active or active.get("arc_id") != arc_id:
+        return
+
+    active["episode_number"] = int(ep_num)
+    updated_recap = str(decision.get("updated_recap_summary") or "").strip()
+    if updated_recap:
+        active["recap_summary"] = updated_recap[:320]
+    elif meta.get("topic"):
+        active["recap_summary"] = f"Episode {ep_num}: {meta.get('topic')} — {decision.get('reason', '')[:160]}"
+
+    loops = list(active.get("open_loops") or [])
+    if loops and int(ep_num) > 1:
+        loops.pop(0)  # resolved oldest open loop
+    new_loop = str(decision.get("new_open_loop") or "").strip()
+    if new_loop and int(ep_num) < int(active.get("total_episodes", 10)):
+        loops.append(new_loop[:160])
+    active["open_loops"] = loops[:4]
+
+    total_eps = int(active.get("total_episodes", 10))
+    if int(ep_num) >= total_eps:
+        active["status"] = "completed"
+        active["completed_at"] = utc_now_iso()
+        arcs.setdefault("completed_arcs", []).append(active)
+        arcs["completed_arcs"] = arcs["completed_arcs"][-20:]
+        arcs["active_arc"] = None
+        print(f"[judge] Saga COMPLETED: '{active.get('title')}' ({total_eps}/{total_eps}) -> moved to completed_arcs!")
+        emit_event("judge", "completed", f"Completed 10-part saga '{active.get('title')}'", run_id=decision["run_id"])
+    else:
+        arcs["active_arc"] = active
+        print(f"[judge] Saga updated: '{active.get('title')}' now at Part {ep_num}/{total_eps}.")
+
+    save_story_arcs(arcs)
+
+
 def _append_lesson(decision: dict[str, Any], meta: dict[str, Any]) -> None:
     lessons = load_lessons_learned()
-    fmt = str(meta.get("format_mode") or "raju_chai_corner")
+    fmt = str(meta.get("content_pillar") or meta.get("format_mode") or "raju_chai_corner")
     takeaway = decision.get("lesson_takeaway") or f"Winner {decision['winner']} ({decision['winner_score']}/100): {decision['reason']}"
     lessons.setdefault("run_takeaways", []).append(
         {
             "run_id": decision["run_id"],
             "topic": meta.get("topic"),
             "format_mode": fmt,
+            "arc_id": meta.get("arc_id"),
+            "episode_number": meta.get("episode_number"),
             "winner": decision["winner"],
             "winner_score": decision["winner_score"],
             "takeaway": takeaway[:240],
@@ -106,11 +170,9 @@ def _append_lesson(decision: dict[str, Any], meta: dict[str, Any]) -> None:
     )
     lessons["run_takeaways"] = lessons["run_takeaways"][-20:]
 
-    # Track winning formats
     wf = lessons.setdefault("winning_formats", {})
     wf[fmt] = int(wf.get(fmt, 0)) + 1
 
-    # Retire weak hooks (< 72) and keep recent critiques
     for s in decision.get("scores", []):
         if s.get("hook", 100) < 75:
             lessons.setdefault("weak_hooks", []).append(
@@ -123,13 +185,11 @@ def _append_lesson(decision: dict[str, Any], meta: dict[str, Any]) -> None:
     lessons["weak_hooks"] = lessons["weak_hooks"][-12:]
     lessons["retired_hooks"] = list(dict.fromkeys(lessons["retired_hooks"]))[-15:]
 
-    # Update winner_dna (top pillars, hook patterns, pacing, spin-off ideas)
-    dna = lessons.setdefault("winner_dna", {
-        "top_pillars": {},
-        "hook_patterns": [],
-        "avg_winning_duration_sec": 105.0,
-        "spin_off_ideas": [],
-    })
+    # Update winner_dna
+    dna = lessons.setdefault(
+        "winner_dna",
+        {"top_pillars": {}, "hook_patterns": [], "avg_winning_duration_sec": 105.0, "spin_off_ideas": []},
+    )
     tp = dna.setdefault("top_pillars", {})
     tp[fmt] = int(tp.get(fmt, 0)) + 1
     win_take = next((t for t in meta.get("takes", []) if t.get("file") == decision["winner"]), None)
@@ -139,15 +199,13 @@ def _append_lesson(decision: dict[str, Any], meta: dict[str, Any]) -> None:
     prev_dur = float(dna.get("avg_winning_duration_sec", 105.0))
     win_dur = float(decision.get("winner_duration_sec") or prev_dur)
     dna["avg_winning_duration_sec"] = round((prev_dur * 0.7) + (win_dur * 0.3), 1)
-    spin_off_dna = str(decision.get("spin_off_idea") or "").strip()
-    if spin_off_dna:
-        dna.setdefault("spin_off_ideas", []).append(spin_off_dna[:140])
+    spin_off = str(decision.get("spin_off_idea") or "").strip()
+    if spin_off:
+        dna.setdefault("spin_off_ideas", []).append(spin_off[:140])
         dna["spin_off_ideas"] = dna["spin_off_ideas"][-10:]
 
-    # Queue spin-off mutations from top-scoring runs
     if decision.get("winner_score", 0) >= 85 and meta.get("topic"):
         lessons.setdefault("top_angles", []).append(f"[{fmt}] {meta.get('topic')} - {meta.get('angle', '')[:100]}")
-        spin_off = str(decision.get("spin_off_idea") or "").strip()
         if spin_off:
             lessons.setdefault("mutation_queue", []).append(
                 {"source_run": decision["run_id"], "format_mode": fmt, "idea": spin_off[:160]}
@@ -158,8 +216,9 @@ def _append_lesson(decision: dict[str, Any], meta: dict[str, Any]) -> None:
     save_lessons_learned(lessons)
     print(f"[judge] Lesson saved [{fmt}] -> {takeaway[:160]}")
 
+
 def judge_run(run_dir: Path | str | None = None) -> dict[str, Any]:
-    """Evaluate 3 cartoon Shorts takes with strict duration & copyright/monetization checks."""
+    """Evaluate 3 takes across v2.2 quality, standalone, arc progression, all-ages & novelty gates."""
     if run_dir is None:
         resolved = get_latest_run_dir()
         if not resolved:
@@ -212,19 +271,25 @@ def judge_run(run_dir: Path | str | None = None) -> dict[str, Any]:
             }
         )
 
+    arc_line = (
+        f"Saga: '{meta.get('arc_title')}' Part {meta.get('episode_number')}/{meta.get('total_episodes', 10)}"
+        if meta.get("arc_id")
+        else "Standalone episode"
+    )
     model = get_gemini_model()
     prompt = f"""You are a strict YouTube Shorts Executive Producer & Monetization Safety Reviewer for "{meta.get('channel_name')}" ({meta.get('channel_handle')}).
-Topic: {meta.get('topic')}
+Topic: {meta.get('topic')} | Pillar: {meta.get('content_pillar') or meta.get('format_mode')} | {arc_line}
 
 Evaluate each take 0-100 on:
-1. `hook`: 3-second stopping power (weight 30%).
-2. `twist_payoff`: Strength of mid-story re-hook & final twist/loop (weight 25%).
-3. `visual_story_clarity`: Clarity across the 10-14 scenes & character expressions (weight 15%).
-4. `caption_readability`: Clean Hinglish/English mobile readability (weight 15%).
-5. `originality_safety`: STRICT originality, zero copied movie dialogue, zero copyrighted music/IP, zero mass-produced template feel (weight 15%).
-
-Set `copyright_safe` to `false` if you detect copied dialogue, copyrighted music references, watermarks, or TV-show clones.
-Also score `all_ages_appeal` (0-100: penalize overly niche slang or mature/dark themes) and `novelty_check` (0-100: penalize repeating recent pillars, hooks, or premises).
+1. `hook`: 3-second stopping power (25%).
+2. `twist_payoff`: Strength of mid-story re-hook & final twist/loop (20%).
+3. `visual_story_clarity`: Clarity across 10-14 scenes & character expressions (12%).
+4. `caption_readability`: Clean Hinglish/English mobile readability (12%).
+5. `originality_safety`: STRICT originality, zero copied dialogue/music/IP/templates (15%).
+6. `standalone_clarity`: Can a brand-new viewer understand & enjoy this episode alone? (8%).
+7. `arc_progression`: Does it meaningfully advance the 10-part saga & cliffhanger? (8%).
+Also score `all_ages_appeal` (0-100: family-safe, no niche slang/dark themes) and `novelty_check` (0-100: penalize repeating recent pillars/hooks/premises).
+Set `copyright_safe` to `false` if you detect copied dialogue, copyrighted music references, watermarks, or TV clones.
 
 Takes:
 {json.dumps(verified_takes, indent=2)}
@@ -233,8 +298,10 @@ Return ONLY valid JSON:
 {{
   "winner": "take_1.mp4",
   "reason": "2 concise sentences explaining why this take wins.",
-  "lesson_takeaway": "1 concrete improvement lesson for the next script run.",
-  "spin_off_idea": "1 fresh spin-off episode idea inspired by the winning take.",
+  "lesson_takeaway": "1 concrete improvement lesson for the next run.",
+  "spin_off_idea": "1 fresh spin-off episode idea inspired by the winner.",
+  "updated_recap_summary": "1-sentence recap of where the saga stands AFTER this winning episode.",
+  "new_open_loop": "1 crisp cliffhanger question leading into the next episode.",
   "scores": [
     {{
       "take_file": "take_1.mp4",
@@ -243,16 +310,20 @@ Return ONLY valid JSON:
       "visual_story_clarity": 85,
       "caption_readability": 90,
       "originality_safety": 95,
+      "standalone_clarity": 88,
+      "arc_progression": 86,
+      "all_ages_appeal": 92,
+      "novelty_check": 89,
       "copyright_safe": true,
       "safety_notes": "Original story & safe audio",
-      "total_score": 88.6,
+      "total_score": 88.1,
       "critique": "One crisp sentence critique."
     }}
   ]
 }}"""
 
-    print(f"[judge] Evaluating {len(verified_takes)} takes in {target_dir.name} (duration & safety gates)...")
-    emit_event("judge", "started", f"Scoring {len(verified_takes)} takes with v2.0 safety gates", run_id=target_dir.name)
+    print(f"[judge] Evaluating {len(verified_takes)} takes in {target_dir.name} (v2.2 full gates)...")
+    emit_event("judge", "started", f"Scoring {len(verified_takes)} takes with v2.2 saga/safety gates", run_id=target_dir.name)
     raw_text = gemini_generate_content(prompt, model=model)
 
     try:
@@ -262,6 +333,10 @@ Return ONLY valid JSON:
 
     lessons_mem = load_lessons_learned()
     retired_hooks = [str(h).lower() for h in lessons_mem.get("retired_hooks", [])]
+    recent_5_pillars = lessons_mem.get("recent_formats", [])[:5]
+    cur_pillar = str(meta.get("content_pillar") or meta.get("format_mode") or "")
+    is_continuing_saga = bool(meta.get("arc_id") and int(meta.get("episode_number") or 1) > 1)
+
     valid_files = {t["file"] for t in verified_takes}
     for s in parsed.scores:
         lc = local_checks.get(s.take_file, {})
@@ -273,23 +348,21 @@ Return ONLY valid JSON:
             s.copyright_safe = False
             s.safety_notes = str(lc.get("safety_notes", "Safety gate failed"))
             s.originality_safety = min(s.originality_safety, 40)
-        # Novelty/repetition penalty if take reuses a retired hook
+
         take_entry = next((t for t in takes if t.get("file") == s.take_file), {})
         hook_low = str(take_entry.get("hook", "")).lower()
-        recent_5_pillars = lessons_mem.get("recent_formats", [])[:5]
-        cur_pillar = str(meta.get("content_pillar") or meta.get("format_mode") or "")
         novelty_penalty = 0.0
         if hook_low and any(rh and rh in hook_low for rh in retired_hooks):
             novelty_penalty += 8.0
-        if cur_pillar and cur_pillar in recent_5_pillars[:2]:
+        # Only penalize repeating pillar for brand-new sagas/standalone runs, not active arc continuations
+        if (not is_continuing_saga) and cur_pillar and cur_pillar in recent_5_pillars[:2]:
             novelty_penalty += 6.0
         if s.novelty_check < 70:
             novelty_penalty += 5.0
         if s.all_ages_appeal < 70:
             novelty_penalty += 6.0
             s.safety_notes = f"{s.safety_notes}; low all_ages_appeal ({s.all_ages_appeal})"
-        if novelty_penalty > 0:
-            s.safety_notes = f"{s.safety_notes}; repetition penalty (-8.0)"
+
         s.retention_pacing = s.twist_payoff
         s.visual_match = s.visual_story_clarity
         s.total_score = _weighted_total(s, novelty_penalty=novelty_penalty)
@@ -305,6 +378,12 @@ Return ONLY valid JSON:
     decision = {
         "run_id": meta.get("run_id", target_dir.name),
         "topic": meta.get("topic"),
+        "pillar": cur_pillar,
+        "format_mode": cur_pillar,
+        "arc_id": meta.get("arc_id"),
+        "arc_title": meta.get("arc_title"),
+        "episode_number": meta.get("episode_number"),
+        "total_episodes": meta.get("total_episodes"),
         "winner": winner_file,
         "winner_file": best_take_path.name,
         "winner_score": best_score_entry.total_score,
@@ -312,11 +391,16 @@ Return ONLY valid JSON:
         "duration_ok": best_score_entry.duration_ok,
         "copyright_safe": best_score_entry.copyright_safe,
         "originality_safety_score": best_score_entry.originality_safety,
+        "standalone_clarity": best_score_entry.standalone_clarity,
+        "arc_progression": best_score_entry.arc_progression,
+        "all_ages_appeal": best_score_entry.all_ages_appeal,
+        "novelty_check": best_score_entry.novelty_check,
         "safety_notes": best_score_entry.safety_notes,
         "reason": parsed.reason,
         "lesson_takeaway": parsed.lesson_takeaway,
         "spin_off_idea": parsed.spin_off_idea,
-        "format_mode": meta.get("format_mode", "raju_chai_corner"),
+        "updated_recap_summary": parsed.updated_recap_summary,
+        "new_open_loop": parsed.new_open_loop,
         "scores": [s.model_dump() for s in parsed.scores],
         "weights": CARTOON_WEIGHTS,
         "model": model,
@@ -325,6 +409,7 @@ Return ONLY valid JSON:
 
     (target_dir / "decision.json").write_text(json.dumps(decision, indent=2), encoding="utf-8")
     _append_lesson(decision, meta)
+    _advance_story_arc(decision, meta)
 
     meta["status"] = "judged"
     meta["winner"] = winner_file
@@ -348,7 +433,7 @@ Return ONLY valid JSON:
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Judge 3 Shorts takes with v2.0 safety gates.")
+    parser = argparse.ArgumentParser(description="Judge 3 Shorts takes with v2.2 saga/safety gates.")
     parser.add_argument("--run-id", type=str, default=None)
     args = parser.parse_args()
     judge_run(run_dir=args.run_id)

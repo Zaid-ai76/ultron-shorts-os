@@ -88,6 +88,10 @@ export interface RunSummary {
   status: string;
   created_at?: string;
   winner?: string;
+  pillar?: string;
+  arc_id?: string;
+  episode_number?: number;
+  total_episodes?: number;
   available_videos: string[];
   video_urls?: Record<string, string>;
   meta: {
@@ -95,6 +99,12 @@ export interface RunSummary {
     youtube_video_id?: string;
     privacy_status?: string;
     visual_mode?: string;
+    content_pillar?: string;
+    format_mode?: string;
+    arc_id?: string;
+    arc_title?: string;
+    episode_number?: number;
+    total_episodes?: number;
   } | null;
   decision: JudgeDecision | null;
   publish_result: PublishResult | null;
@@ -328,6 +338,10 @@ export function listRunsLocal(): RunSummary[] {
           : meta?.status ?? "unknown",
       created_at: meta?.created_at ?? decision?.judged_at,
       winner: decision?.winner ?? meta?.winner,
+      pillar: meta?.content_pillar ?? meta?.format_mode,
+      arc_id: meta?.arc_id,
+      episode_number: meta?.episode_number,
+      total_episodes: meta?.total_episodes,
       available_videos: availableVideos,
       meta: meta ?? null,
       decision,
@@ -387,6 +401,17 @@ export async function getOverviewData() {
         status: row.status,
         created_at: row.created_at ?? undefined,
         winner: row.winner ?? undefined,
+        pillar:
+          (row.pillar as string | undefined) ??
+          (row.format_mode as string | undefined) ??
+          (row.meta as RunSummary["meta"])?.content_pillar,
+        arc_id:
+          (row.arc_id as string | undefined) ??
+          (row.meta as RunSummary["meta"])?.arc_id,
+        episode_number:
+          (row.episode_number as number | undefined) ??
+          (row.meta as RunSummary["meta"])?.episode_number,
+        total_episodes: (row.meta as RunSummary["meta"])?.total_episodes,
         available_videos: Object.keys(videoUrls).filter((k) => ALLOWED_VIDEOS.has(k)),
         video_urls: videoUrls,
         meta: (row.meta as RunSummary["meta"]) ?? null,

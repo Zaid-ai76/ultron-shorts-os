@@ -565,6 +565,20 @@ export default function StudioDashboard() {
                       <p className="mt-1 text-xs font-medium text-zinc-100 line-clamp-2">
                         {run.topic}
                       </p>
+                      {(run.pillar || run.episode_number) && (
+                        <div className="mt-1 flex flex-wrap items-center gap-1">
+                          {run.episode_number && (
+                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-amber-300">
+                              PART {run.episode_number}/{run.total_episodes ?? 10}
+                            </span>
+                          )}
+                          {run.pillar && (
+                            <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[9px] text-zinc-300">
+                              {run.pillar.replace(/_/g, " ")}
+                            </span>
+                          )}
+                        </div>
+                      )}
                       {run.decision && (
                         <p className="mt-1 text-[11px] text-amber-300">
                           Winner: {run.decision.winner} ({run.decision.winner_score}/100)
@@ -631,6 +645,16 @@ export default function StudioDashboard() {
                         Screening Room
                       </span>
                       <span className="font-mono text-xs text-zinc-400">{activeRun.run_id}</span>
+                      {activeRun.episode_number && (
+                        <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-300">
+                          PART {activeRun.episode_number}/{activeRun.total_episodes ?? 10}
+                        </span>
+                      )}
+                      {activeRun.pillar && (
+                        <span className="rounded-full border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300">
+                          {activeRun.pillar.replace(/_/g, " ")}
+                        </span>
+                      )}
                       <span
                         className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${statusBadgeClasses(
                           activeRun.status

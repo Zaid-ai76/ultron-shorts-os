@@ -65,17 +65,28 @@ def _build_seo_metadata(run_dir: Path, cfg: ChannelConfig) -> dict[str, Any]:
 
     raw_title = (winner_take or {}).get("title") or meta.get("topic") or cfg.channel_name
     clean_title = raw_title.replace("#Shorts", "").replace("#shorts", "").strip()
-    if len(clean_title) > 61:
-        clean_title = clean_title[:60].rstrip(" ,.-!?") + "…"
-    title = f"{clean_title} #Shorts"[:70]
+    ep_num = meta.get("episode_number") or decision.get("episode_number")
+    total_eps = meta.get("total_episodes") or decision.get("total_episodes") or 10
+    part_tag = f"Part {ep_num}/{total_eps}" if ep_num else ""
+    if part_tag and f"part {ep_num}" not in clean_title.lower():
+        suffix = f" ({part_tag}) #Shorts"
+    else:
+        suffix = " #Shorts"
+    max_base = max(16, 70 - len(suffix))
+    if len(clean_title) > max_base:
+        clean_title = clean_title[: max_base - 1].rstrip(" ,.-!?") + "…"
+    title = f"{clean_title}{suffix}"[:70]
 
-    hook_line = (winner_take or {}).get("hook") or meta.get("topic") or "Wait for the twist at Raju Chai Corner!"
+    hook_line = (winner_take or {}).get("hook") or meta.get("topic") or "Wait for the twist!"
+    recap_line = str(meta.get("recap_summary") or "").strip()
     twist_line = (winner_take or {}).get("twist_payoff") or "Aapne kya socha tha end mein kya hoga?"
+    recap_block = f"Quick Recap ({part_tag}): {recap_line}\n" if (ep_num and int(ep_num) > 1 and recap_line) else ""
     description = (
         f"{hook_line}\n"
+        f"{recap_block}"
         f"{twist_line}\n\n"
-        f"Subscribe to {cfg.channel_name} ({cfg.channel_handle}) for daily original 2D Hinglish stories!\n"
-        f"Credit: 100% original script, voiceover, and 2D cartoon animation by {cfg.channel_name}.\n\n"
+        f"Subscribe to {cfg.channel_name} ({cfg.channel_handle}) for daily family-safe 2D stories!\n"
+        f"Credit: 100% original script, voiceover, and 2D animation by {cfg.channel_name}.\n\n"
         f"#Shorts #HindiStories #StoryTime #ClipsOfStory"
     )
 

@@ -7,18 +7,20 @@ import os
 from pathlib import Path
 from typing import Any
 
+from agents.brain import load_lessons_learned, save_lessons_learned
 from agents.config import (
     ANALYTICS_SNAPSHOT_PATH,
     OUTPUT_DIR,
     ChannelConfig,
     build_youtube_service,
-    get_gemini_client,
+    gemini_generate_content,
     get_gemini_model,
     load_channel_config,
     record_quota_usage,
     strip_json_fences,
     utc_now_iso,
 )
+from agents.telemetry import emit_event
 
 
 def _draft_replies_with_gemini(
@@ -34,7 +36,6 @@ def _draft_replies_with_gemini(
             for c in comments
         }
 
-    client = get_gemini_client()
     model = get_gemini_model()
 
     compact = [
@@ -54,14 +55,46 @@ Return ONLY a JSON object mapping `comment_id` to `draft_reply`:
 }}"""
 
     try:
-        resp = client.models.generate_content(model=model, contents=prompt)
-        raw = getattr(resp, "text", "") or ""
+        raw = gemini_generate_content(prompt, model=model)
         drafts = json.loads(strip_json_fences(raw))
         if isinstance(drafts, dict):
             return {str(k): str(v) for k, v in drafts.items()}
     except Exception as exc:
         print(f"[analyst] Warning: Gemini reply drafting failed ({exc}). Leaving drafts blank.")
     return {}
+
+
+def _sync_viewer_performance_to_lessons(snapshot: dict[str, Any]) -> None:
+    """Link real YouTube video stats back into output/lessons_learned.json so Brain learns from viewers."""
+    shorts = snapshot.get("recent_shorts", [])
+    if not shorts:
+        return
+    lessons = load_lessons_learned()
+    ranked = sorted(shorts, key=lambda s: int(s.get("views", 0)), reverse=True)
+    avg_views = round(sum(int(s.get("views", 0)) for s in shorts) / max(1, len(shorts)), 1)
+    avg_likes = round(sum(int(s.get("likes", 0)) for s in shorts) / max(1, len(shorts)), 1)
+    lessons["viewer_performance"] = {
+        "updated_at": utc_now_iso(),
+        "videos_tracked": len(shorts),
+        "avg_views": avg_views,
+        "avg_likes": avg_likes,
+        "top_shorts": [
+            {
+                "video_id": s.get("video_id"),
+                "title": s.get("title"),
+                "views": int(s.get("views", 0)),
+                "likes": int(s.get("likes", 0)),
+                "comments": int(s.get("comments", 0)),
+            }
+            for s in ranked[:5]
+        ],
+    }
+    save_lessons_learned(lessons)
+    emit_event(
+        "analyst",
+        "completed",
+        f"Linked viewer stats ({len(shorts)} Shorts, avg {avg_views} views) into lessons_learned.json",
+    )
 
 
 def collect_analytics_snapshot(
@@ -184,6 +217,7 @@ def collect_analytics_snapshot(
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     ANALYTICS_SNAPSHOT_PATH.write_text(json.dumps(snapshot, indent=2), encoding="utf-8")
+    _sync_viewer_performance_to_lessons(snapshot)
 
     if run_dir:
         p = Path(run_dir)

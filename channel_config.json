@@ -17,6 +17,7 @@
   "auto_publish": false,
   "default_privacy": "private",
   "aspect_ratio": "1080x1920",
+  "min_duration_sec": 90,
   "max_duration_sec": 180,
   "allow_trading": false,
   "allow_calls": false,
