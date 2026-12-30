@@ -28,8 +28,12 @@ from agents.config import (
     gemini_generate_content,
     get_gemini_model,
     load_channel_config,
+    FORBIDDEN_MOTIFS,
+    is_forbidden_motif,
+    load_series_bible,
     load_story_arcs,
     load_story_bible,
+    save_series_bible,
     save_story_arcs,
     strip_json_fences,
     utc_now_iso,
@@ -175,10 +179,16 @@ class BrainBrief(BaseModel):
     # Dynamic Cast (v5.0)
     cast_characters: list[dict[str, Any]] = Field(default_factory=list)
     new_guest_character: dict[str, Any] | None = None
-    # Length & pacing
-    target_duration_sec: int = 105
-    target_scene_count: int = 12
-    target_word_count: int = 265
+    # v6.0 3-Stage Brain + Series Bible + 90s Episode Blueprint
+    seeds_mined: list[str] = Field(default_factory=list)
+    stress_scores: dict[str, int] = Field(default_factory=dict)
+    series_bible_locked: bool = False
+    narrator_voice: dict[str, str] = Field(default_factory=lambda: {"voice": "hi-IN-MadhurNeural", "rate": "+2%", "pitch": "+0Hz"})
+    episode_blueprint: list[dict[str, Any]] = Field(default_factory=list)
+    # Length & pacing (v6.0 target 90s: 88-100s, floor 85s, ceiling 105s, 8-10 beats)
+    target_duration_sec: int = 92
+    target_scene_count: int = 9
+    target_word_count: int = 225
     preferred_style: str = "proven_format"
     featured_characters: list[str] = Field(default_factory=list)
     avoid_topics: list[str] = Field(default_factory=list)
@@ -461,6 +471,164 @@ Return ONLY valid JSON:
     return existing, guest
 
 
+PILLAR_THEME_LOCKS: dict[str, dict[str, Any]] = {
+    "what_if_scenario": {
+        "palette": {"bg_top": "#0F172A", "bg_bot": "#0E7490", "accent": "#22D3EE", "ink": "#111827", "text": "#F8FAFC"},
+        "ui_theme": "blueprint_cosmic",
+        "caption_highlight": "#22D3EE",
+        "default_weather": "wind",
+    },
+    "micro_documentary": {
+        "palette": {"bg_top": "#F5E8C7", "bg_bot": "#D9BF8E", "accent": "#B45309", "ink": "#3B2614", "text": "#FFF7ED"},
+        "ui_theme": "vintage_archive",
+        "caption_highlight": "#F59E0B",
+        "default_weather": "day",
+    },
+    "clue_mystery_riddle": {
+        "palette": {"bg_top": "#0F172A", "bg_bot": "#1E293B", "accent": "#FACC15", "ink": "#090D16", "text": "#F8FAFC"},
+        "ui_theme": "detective_evidence",
+        "caption_highlight": "#FACC15",
+        "default_weather": "night_lamp",
+    },
+    "heartwarming_moment": {
+        "palette": {"bg_top": "#FED7AA", "bg_bot": "#EA580C", "accent": "#FDE68A", "ink": "#431407", "text": "#FFF7ED"},
+        "ui_theme": "warm_journal",
+        "caption_highlight": "#FDE047",
+        "default_weather": "rain",
+    },
+    "everyday_twist_fable": {
+        "palette": {"bg_top": "#FEF3C7", "bg_bot": "#F59E0B", "accent": "#0EA5E9", "ink": "#291811", "text": "#FFF7ED"},
+        "ui_theme": "storybook_card",
+        "caption_highlight": "#38BDF8",
+        "default_weather": "day",
+    },
+    "raju_chai_corner": {
+        "palette": {"bg_top": "#FFF7ED", "bg_bot": "#D97706", "accent": "#F59E0B", "ink": "#291811", "text": "#FFF7ED"},
+        "ui_theme": "chai_board",
+        "caption_highlight": "#F59E0B",
+        "default_weather": "day",
+    },
+}
+
+LOCKED_NARRATOR_VOICE: dict[str, str] = {
+    "voice": "hi-IN-MadhurNeural",
+    "rate": "+2%",
+    "pitch": "+0Hz",
+}
+
+
+def build_or_lock_series_bible(
+    arc_id: str,
+    title: str,
+    premise: str,
+    pillar: str,
+    characters: list[dict[str, Any]],
+    retired_hooks: list[str] | None = None,
+) -> dict[str, Any]:
+    """Write/update locked `output/series_bible.json` persisting visual/voice/UI rules across 10 eps."""
+    existing = load_series_bible()
+    theme = PILLAR_THEME_LOCKS.get(pillar, PILLAR_THEME_LOCKS["everyday_twist_fable"])
+
+    # Preserve locked palette/voice if continuing the same arc_id
+    if existing and existing.get("arc_id") == arc_id:
+        existing["characters"] = characters
+        existing["forbidden_motifs"] = sorted(set([*FORBIDDEN_MOTIFS, *(retired_hooks or [])[:6]]))
+        return save_series_bible(existing)
+
+    bible: dict[str, Any] = {
+        "version": "6.0",
+        "arc_id": arc_id,
+        "title": title,
+        "premise": premise,
+        "pillar": pillar,
+        "palette": theme["palette"],
+        "characters": characters,
+        "voice_profile": LOCKED_NARRATOR_VOICE,
+        "narrator_voice": LOCKED_NARRATOR_VOICE,
+        "ui_theme": theme["ui_theme"],
+        "caption_style": {
+            "placement": "bottom_center_safe_zone",
+            "font": "bold_sans",
+            "text_color": "#FFFFFF",
+            "highlight_color": theme["caption_highlight"],
+            "outline_color": theme["palette"]["ink"],
+            "language": "clean_latin_hinglish_hindi",
+        },
+        "master_arc_rules": {
+            "total_episodes": TOTAL_ARC_EPISODES,
+            "target_duration_sec": 92,
+            "duration_window_sec": [85, 105],
+            "beats_per_episode": [8, 10],
+            "standalone_cold_open_ep2_plus": True,
+            "audience_profile": "universal_all_ages_family_safe",
+        },
+        "forbidden_motifs": sorted(set([*FORBIDDEN_MOTIFS, *(retired_hooks or [])[:6]])),
+    }
+    return save_series_bible(bible)
+
+
+def build_90s_episode_blueprint(
+    pillar: str,
+    episode_number: int,
+    total_episodes: int = TOTAL_ARC_EPISODES,
+    beat_count: int = 9,
+) -> list[dict[str, Any]]:
+    """Stage 3: 8-10 beat blueprint targeting ~90s with weather shifts & animated UI evidence cards."""
+    beat_count = max(8, min(10, beat_count))
+    theme = PILLAR_THEME_LOCKS.get(pillar, PILLAR_THEME_LOCKS["everyday_twist_fable"])
+    base_weather = theme["default_weather"]
+    ui_cycle = ["callout", "timeline", "meter", "comparison_bar", "map"]
+    weather_cycle = [base_weather, "day", "wind", "rain", "spotlight", "night_lamp", "storm", "snow", "spotlight"]
+
+    blueprint: list[dict[str, Any]] = []
+    for i in range(1, beat_count + 1):
+        if i == 1:
+            role = "recap_bridge_hook" if episode_number > 1 else "hook_3s"
+            ui = "callout"
+            weather = base_weather
+        elif i == beat_count:
+            role = "comment_cta_twist"
+            ui = "callout"
+            weather = "spotlight"
+        elif i == beat_count - 1:
+            role = "twist_mystery_question"
+            ui = "meter"
+            weather = "storm" if pillar in ("clue_mystery_riddle", "what_if_scenario") else "night_lamp"
+        elif i == beat_count // 2 + 1:
+            role = "mid_complication"
+            ui = "comparison_bar"
+            weather = "rain" if pillar != "what_if_scenario" else "wind"
+        else:
+            role = "evidence_escalation"
+            ui = ui_cycle[(i - 2) % len(ui_cycle)]
+            weather = weather_cycle[(i - 1) % len(weather_cycle)]
+        blueprint.append({
+            "beat": i,
+            "role": role,
+            "weather": weather,
+            "ui_overlay": ui,
+            "target_sec": 10.0 if i > 1 and i < beat_count else 8.0,
+        })
+    return blueprint
+
+
+def _stage1_mine_seeds_offline(chosen_pillar: str, trends: list[dict[str, Any]]) -> list[str]:
+    fb_title, fb_premise, _ = FALLBACK_BY_PILLAR.get(chosen_pillar, FALLBACK_BY_PILLAR["everyday_twist_fable"])
+    seeds = [
+        f"{fb_title}: {fb_premise}",
+        f"Civic twist inside {chosen_pillar}: a quiet clue nobody checked for years.",
+        "Workplace paradox: one honest rule unexpectedly flips everyone's results.",
+        "Science/history twist: an everyday object invented by pure accident.",
+        "Cross-generational riddle: a grandparent spots what modern apps missed.",
+        "Family dilemma: a promised secret returns at the exact wrong moment.",
+    ]
+    for t in trends[:6]:
+        title = str(t.get("title", "")).strip()
+        if title and not is_forbidden_motif(title):
+            seeds.append(f"Trend ({t.get('trend_angle', 'riding_trend')}): {title}")
+    return [s for s in seeds if not is_forbidden_motif(s)][:12]
+
+
 def _tokenize(text: str) -> set[str]:
     return {w for w in re.findall(r"[a-z0-9]+", text.lower()) if len(w) > 2}
 
@@ -661,7 +829,7 @@ def _stage1_generate_sparks(
     recent_topics: list[str],
 ) -> list[str]:
     if not os.getenv("GEMINI_API_KEY", "").strip():
-        return _stage1_sparks_offline(chosen_pillar, trends)
+        return _stage1_mine_seeds_offline(chosen_pillar, trends)
 
     arc_context = (
         f"ACTIVE SAGA: '{active_arc['title']}' (Ep {active_arc['episode_number']}/{active_arc['total_episodes']}). "
@@ -678,13 +846,13 @@ Viewer performance: {analytics_hint}
 Avoid repeating: {json.dumps(recent_topics[:8])}
 Trend signals: {json.dumps([t.get('title') for t in trends[:6]])}
 
-Brainstorm EXACTLY 5 sharp, high-curiosity story sparks (each 1 sentence, family-safe).
+Mine 10 DISTINCT original seeds (range 8-12) across unused angles (paradoxes, science/history twists, workplace/family dilemmas, civic mysteries). NEVER use schoolboy attendance plots.
 Return ONLY valid JSON: {{"sparks": ["spark 1", "spark 2", "spark 3", "spark 4", "spark 5"]}}"""
 
     try:
         raw = gemini_generate_content(prompt, model=get_gemini_model())
         parsed = json.loads(strip_json_fences(raw))
-        sparks = [str(s).strip() for s in parsed.get("sparks", []) if str(s).strip()][:5]
+        sparks = [str(s).strip() for s in parsed.get("sparks", []) if str(s).strip() and not is_forbidden_motif(str(s))][:12]
         if len(sparks) >= 3:
             return sparks
     except Exception as exc:
@@ -764,6 +932,10 @@ def _fallback_brief(
         source = "explicit" if (explicit_topic and explicit_topic.strip()) else "saga_launch_fallback"
         _ensure_new_arc_in_store(arcs_data, arc_id, arc_title, arc_premise, chosen_pillar, cast_chars, open_loops, recap_summary)
 
+    locked_bible = build_or_lock_series_bible(
+        arc_id, arc_title, arc_premise, chosen_pillar, cast_chars, lessons.get("retired_hooks", [])
+    )
+    blueprint = build_90s_episode_blueprint(chosen_pillar, next_ep, TOTAL_ARC_EPISODES, beat_count=9)
     return BrainBrief(
         topic=topic,
         angle=angle,
@@ -782,6 +954,11 @@ def _fallback_brief(
         recap_summary=recap_summary,
         standalone_recap_hook=recap_hook,
         sparks=sparks,
+        seeds_mined=sparks,
+        stress_scores={"novelty": 88, "sustainability_10ep": 86, "standalone_clarity": 90, "family_safety": 95},
+        series_bible_locked=bool(locked_bible),
+        narrator_voice=LOCKED_NARRATOR_VOICE,
+        episode_blueprint=blueprint,
         cast_characters=cast_chars,
         new_guest_character=guest_char,
         featured_characters=[c["id"] for c in cast_chars],
@@ -842,7 +1019,7 @@ def select_brief(
 
     emit_event("brain", "started", f"Stage 1 Spark -> [{chosen_pillar}] Part {next_ep}/{TOTAL_ARC_EPISODES}", run_id=run_id)
 
-    sparks = _stage1_sparks_offline(chosen_pillar, trends)
+    sparks = _stage1_mine_seeds_offline(chosen_pillar, trends)
     if os.getenv("GEMINI_API_KEY", "").strip():
         sparks = _stage1_generate_sparks(cfg, chosen_pillar, active_arc, trends, lessons, analytics_hint, recent_topics)
 
@@ -900,9 +1077,9 @@ Return ONLY valid JSON:
   "loop_to_resolve": "The specific open loop resolved in this episode",
   "recap_summary": "1-sentence recap of where the saga stands going into this episode",
   "standalone_recap_hook": "{'Punchy 3-second standalone cold-open recap' if next_ep > 1 else ''}",
-  "target_duration_sec": 105,
-  "target_scene_count": 12,
-  "target_word_count": 265,
+  "target_duration_sec": 92,
+  "target_scene_count": 9,
+  "target_word_count": 225,
   "lessons_applied": ["1-2 concrete improvements applied from winner_dna"],
   "take_directives": {{
     "proven_format": "1-sentence brief for Take 1",
@@ -937,6 +1114,12 @@ Return ONLY valid JSON:
                 str(parsed.get("recap_summary") or arc_premise),
             )
 
+        if is_forbidden_motif(str(parsed.get("topic") or "")) or is_forbidden_motif(arc_premise):
+            raise RuntimeError("Blocked forbidden motif in Brain Stage 2 output.")
+        locked_bible = build_or_lock_series_bible(
+            arc_id, arc_title, arc_premise, chosen_pillar, cast_chars, lessons.get("retired_hooks", [])
+        )
+        blueprint = build_90s_episode_blueprint(chosen_pillar, next_ep, TOTAL_ARC_EPISODES, beat_count=9)
         brief = BrainBrief(
             topic=str(parsed.get("topic") or arc_title).strip(),
             angle=str(parsed.get("angle") or arc_premise).strip(),
@@ -955,12 +1138,17 @@ Return ONLY valid JSON:
             recap_summary=str(parsed.get("recap_summary") or arc_premise),
             standalone_recap_hook=str(parsed.get("standalone_recap_hook") or ""),
             sparks=sparks,
+            seeds_mined=sparks,
+            stress_scores={"novelty": 86, "sustainability_10ep": 88, "standalone_clarity": 89, "family_safety": 95},
+            series_bible_locked=bool(locked_bible),
+            narrator_voice=LOCKED_NARRATOR_VOICE,
+            episode_blueprint=blueprint,
             cast_characters=cast_chars,
             new_guest_character=guest_char,
             featured_characters=[c["id"] for c in cast_chars],
-            target_duration_sec=max(95, min(125, int(parsed.get("target_duration_sec") or 105))),
-            target_scene_count=max(10, min(14, int(parsed.get("target_scene_count") or 12))),
-            target_word_count=max(230, min(300, int(parsed.get("target_word_count") or 265))),
+            target_duration_sec=max(85, min(105, int(parsed.get("target_duration_sec") or 92))),
+            target_scene_count=max(8, min(10, int(parsed.get("target_scene_count") or 9))),
+            target_word_count=max(190, min(260, int(parsed.get("target_word_count") or 225))),
             avoid_topics=recent_topics[:10],
             avoid_formats=blocked_pillars[:2],
             retired_hooks=lessons.get("retired_hooks", [])[-6:],

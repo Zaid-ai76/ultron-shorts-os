@@ -24,6 +24,8 @@ from agents.config import (
     gemini_generate_content,
     get_gemini_model,
     get_latest_run_dir,
+    is_forbidden_motif,
+    load_series_bible,
     load_story_arcs,
     save_story_arcs,
     strip_json_fences,
@@ -60,6 +62,9 @@ class TakeScore(BaseModel):
     arc_progression: int = Field(default=85, ge=0, le=100)
     all_ages_appeal: int = Field(default=90, ge=0, le=100)
     novelty_check: int = Field(default=90, ge=0, le=100)
+    topic_originality: int = Field(default=90, ge=0, le=100)
+    character_activity: int = Field(default=90, ge=0, le=100)
+    series_consistency: int = Field(default=90, ge=0, le=100)
     # Backward-compatible mirrors for dashboard/
     retention_pacing: int = Field(default=0, ge=0, le=100)
     visual_match: int = Field(default=0, ge=0, le=100)
@@ -100,7 +105,10 @@ def _weighted_total(score: TakeScore, novelty_penalty: float = 0.0) -> float:
     return round(max(0.0, min(100.0, base)), 2)
 
 
-def _check_local_safety(narration: str) -> tuple[bool, str]:
+def _check_local_safety(narration: str, topic: str = "") -> tuple[bool, str]:
+    motif = is_forbidden_motif(f"{topic} {narration}")
+    if motif:
+        return False, f"REJECTED forbidden motif clone: {motif}"
     low = narration.lower()
     hits = [t for t in RISKY_COPYRIGHT_TERMS if t in low]
     if hits:
@@ -247,8 +255,8 @@ def judge_run(run_dir: Path | str | None = None) -> dict[str, Any]:
         if not take_file.exists() or take_file.stat().st_size == 0:
             raise FileNotFoundError(f"Expected take video missing or empty: {take_file}")
         actual_duration = round(probe_media_duration(take_file) or float(take.get("duration_sec", 0.0)), 2)
-        duration_ok = 90.0 <= actual_duration <= 180.0
-        local_safe, safety_note = _check_local_safety(str(take.get("narration", "")))
+        duration_ok = 85.0 <= actual_duration <= 105.0
+        local_safe, safety_note = _check_local_safety(str(take.get("narration", "")), str(meta.get("topic", "")))
         local_checks[take["file"]] = {
             "duration_sec": actual_duration,
             "duration_ok": duration_ok,
@@ -345,7 +353,7 @@ Return ONLY valid JSON:
         s.duration_sec = float(lc.get("duration_sec", 0.0))
         s.duration_ok = bool(lc.get("duration_ok", True))
         if not s.duration_ok:
-            print(f"[judge] WARNING: {s.take_file} duration {s.duration_sec}s is outside 90-180s target!")
+            print(f"[judge] WARNING: {s.take_file} duration {s.duration_sec}s is outside 85-105s v6.0 90s_window target!")
         if not lc.get("copyright_safe", True):
             s.copyright_safe = False
             s.safety_notes = str(lc.get("safety_notes", "Safety gate failed"))
@@ -365,6 +373,18 @@ Return ONLY valid JSON:
             novelty_penalty += 6.0
             s.safety_notes = f"{s.safety_notes}; low all_ages_appeal ({s.all_ages_appeal})"
 
+        # v6.0 series consistency & character activity gates
+        sb = load_series_bible()
+        if sb and meta.get("arc_id") and sb.get("arc_id") == meta.get("arc_id"):
+            s.series_consistency = max(s.series_consistency, 92)
+        if cur_pillar != "raju_chai_corner":
+            cast_names_low = " ".join(str(c.get("name", "")).lower() for c in meta.get("cast_characters", []) if isinstance(c, dict))
+            if any(tok in cast_names_low.split() for tok in ("raju", "vikram", "seth")):
+                s.series_consistency = min(s.series_consistency, 35)
+                s.copyright_safe = False
+                s.safety_notes = f"{s.safety_notes}; chai trio leaked into {cur_pillar}"
+        if not s.copyright_safe:
+            s.topic_originality = min(s.topic_originality, 30)
         s.retention_pacing = s.twist_payoff
         s.visual_match = s.visual_story_clarity
         s.total_score = _weighted_total(s, novelty_penalty=novelty_penalty)
@@ -397,6 +417,10 @@ Return ONLY valid JSON:
         "arc_progression": best_score_entry.arc_progression,
         "all_ages_appeal": best_score_entry.all_ages_appeal,
         "novelty_check": best_score_entry.novelty_check,
+        "topic_originality": best_score_entry.topic_originality,
+        "character_activity": best_score_entry.character_activity,
+        "series_consistency": best_score_entry.series_consistency,
+        "window_90s_ok": best_score_entry.duration_ok,
         "safety_notes": best_score_entry.safety_notes,
         "reason": parsed.reason,
         "lesson_takeaway": parsed.lesson_takeaway,

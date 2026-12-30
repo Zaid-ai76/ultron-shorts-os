@@ -1,9 +1,11 @@
-"""Scout Agent v2.1: Global Trend Radar & Multi-Format Trend-Maker.
+"""Scout Agent v6.0: Deep Multi-Domain Idea-Search + Novelty Scoring.
 
-- Pulls Google Trends RSS for India (`IN`) and Global (`US`) plus YouTube RSS.
-- Reddit `hot.json` is disabled (403 Blocked on automated requests).
-- Labels every candidate with both `trend_angle` (`"riding_trend"` vs `"new_trend_format"`)
-  and `format_mode` across all 5 rotated universes.
+- Fetches India (`IN`) + Global (`US`) Google Trends RSS and YouTube RSS.
+- Expands coverage with multi-domain original seed queries (paradoxes, science/history
+  twists, workplace/family dilemmas, civic mysteries) across all 6 content pillars.
+- Tags every item with `pillar`, `format_mode`, `trend_angle` (`riding_trend` |
+  `new_trend_format`), `domain`, and `novelty_score` penalizing recent runs and
+  strictly blocking forbidden motifs (e.g., schoolboy attendance premise).
 """
 
 from __future__ import annotations
@@ -20,12 +22,13 @@ from agents.config import (
     TRENDS_PATH,
     ChannelConfig,
     get_supabase_config,
+    is_forbidden_motif,
     load_channel_config,
     utc_now_iso,
 )
 from agents.telemetry import emit_event
 
-USER_AGENT = "ultron-shorts-os/2.1 (CLIPS OF STORY; educational storytelling research)"
+USER_AGENT = "ultron-shorts-os/6.0 (CLIPS OF STORY; original storytelling research)"
 
 UNSAFE_KEYWORDS = {
     "nsfw", "porn", "sex", "murder", "suicide", "terror", "bomb", "riot", "war",
@@ -34,81 +37,137 @@ UNSAFE_KEYWORDS = {
 }
 
 STORY_BOOST_KEYWORDS = {
-    "story", "funny", "chai", "tea", "street", "friend", "boss", "office", "college",
-    "shop", "money", "bill", "trick", "hack", "discount", "free", "wait", "twist",
-    "shocked", "mistake", "clever", "smart", "neighbour", "neighbor", "uncle", "aunty",
-    "auto", "metro", "train", "food", "cricket", "festival", "phone", "wifi", "rent",
-    "bargain", "deal", "indian", "jugaad", "life", "why", "secret", "truth", "viral",
-    "challenge", "price", "rule", "myth", "fact", "debate", "what if", "future",
+    "story", "paradox", "history", "science", "invention", "clock", "bridge", "city",
+    "office", "boss", "family", "grandpa", "mystery", "riddle", "clue", "signal",
+    "water", "metro", "train", "light", "map", "paper", "money", "bill", "promise",
+    "twist", "what if", "why", "how", "secret", "origin", "civic", "park", "library",
+    "chai", "tea", "challenge", "neighbour", "neighbor", "doctor", "engineer", "rain",
 }
 
-# Original recurring formats spanning ALL 6 all-ages pillars ("new_trend_format")
-NEW_TREND_FORMATS = [
-    ("The Borrowed Umbrella That Saved Two Families", "everyday_twist_fable"),
-    ("What If Everyone's Kindness Score Floated Above Them?", "what_if_scenario"),
-    ("What If Internet Disappeared For 7 Days In India?", "what_if_scenario"),
-    ("How One Simple Paperclip Changed Every Office Forever", "micro_documentary"),
-    ("Why Do Railway Clocks All Look Identical Worldwide?", "micro_documentary"),
-    ("The Missing Train Ticket: Can You Spot The Clue?", "clue_mystery_riddle"),
-    ("Three Footprints On A Wet Terrace: Detective Riddle", "clue_mystery_riddle"),
-    ("The Grandpa Who Left A Note In Every Library Book", "heartwarming_moment"),
-    ("Ek Cup Chai Challenge: 100 Rupee Smart Test", "raju_chai_corner"),
+# Multi-domain original seed bank (paradoxes, science/history twists, workplace/family dilemmas, civic mysteries)
+MULTI_DOMAIN_SEEDS: list[tuple[str, str, str]] = [
+    # Paradoxes & What-If
+    ("The Ship Of Theseus In One Family Kitchen", "what_if_scenario", "paradox"),
+    ("What If City Traffic Lights Only Turned Green For Honest Drivers?", "what_if_scenario", "paradox"),
+    ("What If Every Elevator Stopped On The Floor You Needed Most?", "what_if_scenario", "paradox"),
+    ("The Two-Envelope Salary Dilemma That Tricks Smart Minds", "what_if_scenario", "paradox"),
+    # Science & History Twists
+    ("Why Railway Clocks Around The World Pause At 59 Seconds", "micro_documentary", "science_history"),
+    ("How One Accidental Spill Created The Post-It Note Empire", "micro_documentary", "science_history"),
+    ("Why Airplane Windows Have A Tiny Hole You Never Notice", "micro_documentary", "science_history"),
+    ("The Forgotten Engineer Who Fixed A Leaning City Tower", "micro_documentary", "science_history"),
+    # Workplace & Family Dilemmas
+    ("The Midnight Bonus Memo Nobody Read Until Monday", "everyday_twist_fable", "workplace_dilemma"),
+    ("The Borrowed Brass Watch Passed Between Two Neighbors", "everyday_twist_fable", "family_dilemma"),
+    ("The Office Suggestion Box That Reversed Everyone's Role", "everyday_twist_fable", "workplace_dilemma"),
+    ("The Grandpa Who Left A Hidden Map Inside Recipe Books", "heartwarming_moment", "family_dilemma"),
+    ("The Rainy Bus Stop Where Three Strangers Shared One Secret", "heartwarming_moment", "civic_mystery"),
+    # Civic Mysteries & Riddles
+    ("Why Does Street Lamp Number 42 Blink Morse Code At Dusk?", "clue_mystery_riddle", "civic_mystery"),
+    ("The Missing Park Bench Plaque: Three Footprints Tell The Truth", "clue_mystery_riddle", "civic_mystery"),
+    ("The Sealed Time Capsule Under The Old Post Office Steps", "clue_mystery_riddle", "civic_mystery"),
+    # Classic Chai Pillar (10% weight only)
+    ("Ek Cup Chai Challenge: 100 Rupee Smart Math Test", "raju_chai_corner", "chai_comedy"),
 ]
+
+
+def _tokenize(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]+", text.lower()) if len(w) > 2}
+
+
+def _load_recent_titles(limit: int = 15) -> list[str]:
+    titles: list[str] = []
+    if not OUTPUT_DIR.exists():
+        return titles
+    for rdir in sorted(
+        [p for p in OUTPUT_DIR.iterdir() if p.is_dir() and p.name.startswith("run_")],
+        key=lambda p: p.name,
+        reverse=True,
+    )[:limit]:
+        mp = rdir / "run_meta.json"
+        if not mp.exists():
+            continue
+        try:
+            meta = json.loads(mp.read_text(encoding="utf-8"))
+            if meta.get("topic"):
+                titles.append(str(meta["topic"]))
+            if meta.get("arc_title"):
+                titles.append(str(meta["arc_title"]))
+        except Exception:
+            continue
+    return titles
 
 
 def _is_safe_title(title: str) -> bool:
     low = title.lower()
-    return not any(word in low for word in UNSAFE_KEYWORDS)
+    if any(word in low for word in UNSAFE_KEYWORDS):
+        return False
+    if is_forbidden_motif(title):
+        return False
+    return True
 
 
-def _infer_format_mode(title: str) -> str:
+def _infer_pillar(title: str) -> str:
     low = title.lower()
-    if any(k in low for k in ("what if", "future", "ai ", "space", "2050", "disappear", "robot")):
+    if any(k in low for k in ("what if", "paradox", "future", "freeze", "disappear", "elevator", "robot", "space")):
         return "what_if_scenario"
-    if any(k in low for k in ("how ", "why ", "history", "origin", "invent", "fact", "science", "secret")):
+    if any(k in low for k in ("how ", "why ", "history", "origin", "invent", "science", "tower", "airplane", "clock")):
         return "micro_documentary"
-    if any(k in low for k in ("mystery", "riddle", "clue", "missing", "spot", "detective", "solve")):
+    if any(k in low for k in ("mystery", "riddle", "clue", "lamp", "plaque", "capsule", "missing", "morse", "detective")):
         return "clue_mystery_riddle"
-    if any(k in low for k in ("kind", "grandpa", "family", "smile", "help", "saved", "heart", "mom", "dad")):
+    if any(k in low for k in ("grandpa", "family", "stranger", "recipe", "smile", "kind", "bus stop", "help", "saved")):
         return "heartwarming_moment"
     if any(k in low for k in ("chai", "tea", "seth", "raju", "stall", "biscuit")):
         return "raju_chai_corner"
     return "everyday_twist_fable"
 
 
-def _score_candidate(title: str, source: str, trend_angle: str) -> int:
-    low = title.lower()
-    score = 50
+def _compute_novelty_score(title: str, recent_titles: list[str]) -> int:
+    if is_forbidden_motif(title):
+        return 0
+    c_toks = _tokenize(title)
+    if not c_toks:
+        return 40
+    max_overlap = 0.0
+    for prev in recent_titles:
+        p_toks = _tokenize(prev)
+        if not p_toks:
+            continue
+        overlap = len(c_toks & p_toks) / max(1, min(len(c_toks), len(p_toks)))
+        if overlap > max_overlap:
+            max_overlap = overlap
+    return max(0, min(100, int(round(100 * (1.0 - max_overlap * 0.9)))))
 
+
+def _score_candidate(title: str, source: str, trend_angle: str, novelty_score: int) -> int:
+    if novelty_score == 0:
+        return 0
+    low = title.lower()
+    base = 42
     if source.startswith("google_trends_in"):
-        score += 18
+        base += 16
     elif source.startswith("google_trends_us"):
-        score += 15
-    elif source == "trend_maker_format":
-        score += 22
+        base += 14
+    elif source == "multi_domain_seed":
+        base += 20
     elif source == "youtube_rss":
-        score += 8
+        base += 8
 
     if trend_angle == "new_trend_format":
-        score += 6
-
+        base += 5
     hits = sum(1 for kw in STORY_BOOST_KEYWORDS if kw in low)
-    score += min(20, hits * 5)
-
-    word_count = len(title.split())
-    if 3 <= word_count <= 12:
-        score += 8
-    elif word_count > 18:
-        score -= 8
-
-    return max(0, min(100, score))
+    base += min(18, hits * 4)
+    if 4 <= len(title.split()) <= 14:
+        base += 6
+    # Blend base quality (65%) + novelty (35%)
+    return max(0, min(100, int(round(base * 0.65 + novelty_score * 0.35))))
 
 
 def _normalize_key(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
 
 
-def _fetch_google_trends_rss(geo: str, limit: int = 12) -> list[dict[str, Any]]:
+def _fetch_google_trends_rss(geo: str, recent_titles: list[str], limit: int = 12) -> list[dict[str, Any]]:
     url = f"https://trends.google.com/trending/rss?geo={geo}"
     source_name = f"google_trends_{geo.lower()}"
     results: list[dict[str, Any]] = []
@@ -121,14 +180,19 @@ def _fetch_google_trends_rss(geo: str, limit: int = 12) -> list[dict[str, Any]]:
             link = (item.findtext("link") or "").strip()
             if not title or not _is_safe_title(title):
                 continue
+            pillar = _infer_pillar(title)
+            nov = _compute_novelty_score(title, recent_titles)
             results.append(
                 {
                     "title": title,
                     "source": source_name,
+                    "domain": "live_trend",
+                    "pillar": pillar,
+                    "format_mode": pillar,
                     "trend_angle": "riding_trend",
-                    "format_mode": _infer_format_mode(title),
+                    "novelty_score": nov,
                     "url": link,
-                    "score": _score_candidate(title, source_name, "riding_trend"),
+                    "score": _score_candidate(title, source_name, "riding_trend", nov),
                     "captured_at": utc_now_iso(),
                 }
             )
@@ -137,7 +201,7 @@ def _fetch_google_trends_rss(geo: str, limit: int = 12) -> list[dict[str, Any]]:
     return results
 
 
-def _fetch_youtube_rss(channel_id: str, limit: int = 10) -> list[dict[str, Any]]:
+def _fetch_youtube_rss(channel_id: str, recent_titles: list[str], limit: int = 10) -> list[dict[str, Any]]:
     url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
     results: list[dict[str, Any]] = []
     try:
@@ -151,14 +215,19 @@ def _fetch_youtube_rss(channel_id: str, limit: int = 10) -> list[dict[str, Any]]
             link = link_el.attrib.get("href", "") if link_el is not None else ""
             if not title:
                 continue
+            pillar = _infer_pillar(title)
+            nov = _compute_novelty_score(title, recent_titles)
             results.append(
                 {
                     "title": title,
                     "source": "youtube_rss",
+                    "domain": "own_channel",
+                    "pillar": pillar,
+                    "format_mode": pillar,
                     "trend_angle": "riding_trend",
-                    "format_mode": _infer_format_mode(title),
+                    "novelty_score": nov,
                     "url": link,
-                    "score": _score_candidate(title, "youtube_rss", "riding_trend"),
+                    "score": _score_candidate(title, "youtube_rss", "riding_trend", nov),
                     "captured_at": utc_now_iso(),
                     "is_own_channel": True,
                 }
@@ -168,19 +237,27 @@ def _fetch_youtube_rss(channel_id: str, limit: int = 10) -> list[dict[str, Any]]
     return results
 
 
-def _build_trend_maker_candidates() -> list[dict[str, Any]]:
-    return [
-        {
-            "title": title,
-            "source": "trend_maker_format",
-            "trend_angle": "new_trend_format",
-            "format_mode": format_mode,
-            "url": "",
-            "score": _score_candidate(title, "trend_maker_format", "new_trend_format"),
-            "captured_at": utc_now_iso(),
-        }
-        for title, format_mode in NEW_TREND_FORMATS
-    ]
+def _build_multi_domain_seeds(recent_titles: list[str]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for title, pillar, domain in MULTI_DOMAIN_SEEDS:
+        if not _is_safe_title(title):
+            continue
+        nov = _compute_novelty_score(title, recent_titles)
+        out.append(
+            {
+                "title": title,
+                "source": "multi_domain_seed",
+                "domain": domain,
+                "pillar": pillar,
+                "format_mode": pillar,
+                "trend_angle": "new_trend_format",
+                "novelty_score": nov,
+                "url": "",
+                "score": _score_candidate(title, "multi_domain_seed", "new_trend_format", nov),
+                "captured_at": utc_now_iso(),
+            }
+        )
+    return out
 
 
 def _upsert_supabase_trends(candidates: list[dict[str, Any]], channel_id: str) -> None:
@@ -210,6 +287,9 @@ def _upsert_supabase_trends(candidates: list[dict[str, Any]], channel_id: str) -
     ]
     try:
         resp = requests.post(endpoint, headers=headers, json=rows, timeout=10)
+        if resp.status_code == 400 and "PGRST204" in resp.text and "'captured_at'" in resp.text:
+            slim_rows = [{k: v for k, v in r.items() if k != "captured_at"} for r in rows]
+            resp = requests.post(endpoint, headers=headers, json=slim_rows, timeout=10)
         if not resp.ok:
             print(f"[scout] Warning: Supabase trends upsert failed ({resp.status_code}): {resp.text[:200]}")
     except Exception as exc:
@@ -217,30 +297,32 @@ def _upsert_supabase_trends(candidates: list[dict[str, Any]], channel_id: str) -
 
 
 def run_scout(cfg: ChannelConfig | None = None, run_id: str | None = None) -> dict[str, Any]:
-    """Collect global + India Google Trends RSS, YouTube RSS, and multi-format trend-maker concepts."""
+    """Collect IN/US Google Trends RSS, YouTube RSS, and multi-domain original seeds with novelty scores."""
     cfg = cfg or load_channel_config()
-    emit_event("scout", "started", f"Scanning global/IN trends & multi-format ideas for {cfg.channel_handle}", run_id=run_id)
+    recent_titles = _load_recent_titles()
+    emit_event("scout", "started", f"v6.0 deep idea-search (IN/US + multi-domain) for {cfg.channel_handle}", run_id=run_id)
 
     raw_items: list[dict[str, Any]] = []
-    raw_items.extend(_fetch_google_trends_rss("IN"))
-    raw_items.extend(_fetch_google_trends_rss("US"))
-    raw_items.extend(_build_trend_maker_candidates())
-    own_videos = _fetch_youtube_rss(cfg.channel_id)
+    raw_items.extend(_fetch_google_trends_rss("IN", recent_titles))
+    raw_items.extend(_fetch_google_trends_rss("US", recent_titles))
+    raw_items.extend(_build_multi_domain_seeds(recent_titles))
+    own_videos = _fetch_youtube_rss(cfg.channel_id, recent_titles)
 
     seen: set[str] = set()
     candidates: list[dict[str, Any]] = []
-    for item in sorted(raw_items, key=lambda x: x["score"], reverse=True):
+    for item in sorted(raw_items, key=lambda x: (x["score"], x["novelty_score"]), reverse=True):
         key = _normalize_key(item["title"])
-        if not key or key in seen:
+        if not key or key in seen or item["novelty_score"] == 0:
             continue
         seen.add(key)
         candidates.append(item)
 
     payload: dict[str, Any] = {
         "captured_at": utc_now_iso(),
+        "version": "6.0",
         "channel_id": cfg.channel_id,
         "candidate_count": len(candidates),
-        "candidates": candidates[:30],
+        "candidates": candidates[:35],
         "own_channel_recent": own_videos,
     }
 
@@ -250,15 +332,16 @@ def run_scout(cfg: ChannelConfig | None = None, run_id: str | None = None) -> di
 
     riding = sum(1 for c in candidates if c.get("trend_angle") == "riding_trend")
     new_fmt = sum(1 for c in candidates if c.get("trend_angle") == "new_trend_format")
-    formats_seen = sorted({c.get("format_mode", "twist_micro_drama") for c in candidates})
+    pillars_seen = sorted({c.get("pillar", "everyday_twist_fable") for c in candidates})
+    domains_seen = sorted({c.get("domain", "general") for c in candidates})
     emit_event(
         "scout",
         "completed",
-        f"Saved {len(candidates)} candidates ({riding} riding, {new_fmt} new format) across {len(formats_seen)} formats.",
+        f"v6.0 saved {len(candidates)} candidates ({riding} riding, {new_fmt} new format) across {len(domains_seen)} domains.",
         run_id=run_id,
-        meta={"candidate_count": len(candidates), "formats": formats_seen},
+        meta={"candidate_count": len(candidates), "pillars": pillars_seen, "domains": domains_seen},
     )
-    print(f"[scout] Saved {len(candidates[:30])} candidates ({riding} riding, {new_fmt} new format) across {formats_seen} -> {TRENDS_PATH}")
+    print(f"[scout] v6.0 saved {len(candidates[:35])} candidates across {pillars_seen} (domains: {domains_seen})")
     return payload
 
 

@@ -24,9 +24,35 @@ AGENT_LOGS_PATH = OUTPUT_DIR / "agent_logs.json"
 TRENDS_PATH = OUTPUT_DIR / "trends.json"
 LESSONS_LEARNED_PATH = OUTPUT_DIR / "lessons_learned.json"
 STORY_ARCS_PATH = OUTPUT_DIR / "story_arcs.json"
+SERIES_BIBLE_PATH = OUTPUT_DIR / "series_bible.json"
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DAILY_YOUTUBE_QUOTA_LIMIT = 10_000
+
+# Hard ban: never copy, adapt, or paraphrase the reference video's schoolboy attendance plot.
+FORBIDDEN_MOTIFS: tuple[str, ...] = (
+    "low attendance",
+    "attendance mystery",
+    "schoolboy attendance",
+    "absent student attendance",
+    "attendance register",
+    "missing attendance",
+    "fake attendance",
+    "attendance scam",
+    "attendance trick",
+)
+
+
+def is_forbidden_motif(text: str) -> str | None:
+    """Return the matched forbidden motif phrase if text copies a banned premise, else None."""
+    low = (text or "").lower()
+    for motif in FORBIDDEN_MOTIFS:
+        if motif in low:
+            return motif
+    # Also catch combined 'school' + 'attendance' paraphrases
+    if ("attendance" in low) and any(k in low for k in ("schoolboy", "student", "classroom", "teacher", "roll call")):
+        return "schoolboy_attendance_paraphrase"
+    return None
 
 T = TypeVar("T")
 
@@ -224,6 +250,25 @@ def load_story_arcs(path: Path = STORY_ARCS_PATH) -> dict[str, Any]:
 
 def save_story_arcs(data: dict[str, Any], path: Path = STORY_ARCS_PATH) -> dict[str, Any]:
     """Persist output/story_arcs.json cleanly."""
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    data["updated_at"] = utc_now_iso()
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return data
+
+
+def load_series_bible(path: Path = SERIES_BIBLE_PATH) -> dict[str, Any] | None:
+    """Load locked output/series_bible.json for the active 10-part series, if present."""
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def save_series_bible(data: dict[str, Any], path: Path = SERIES_BIBLE_PATH) -> dict[str, Any]:
+    """Persist locked output/series_bible.json cleanly."""
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     data["updated_at"] = utc_now_iso()
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")

@@ -42,6 +42,7 @@ from agents.config import (
     get_visual_mode,
     is_image_gen_enabled,
     load_channel_config,
+    load_series_bible,
     load_story_bible,
     require_ffmpeg,
     require_ffprobe,
@@ -52,8 +53,9 @@ from agents.telemetry import emit_event
 
 ANIM_FPS = 12
 OUT_FPS = 24
-MIN_SHORT_DURATION_SEC = 90.0
-MAX_SHORT_DURATION_SEC = 180.0
+MIN_SHORT_DURATION_SEC = 85.0
+TARGET_SHORT_DURATION_SEC = 92.0
+MAX_SHORT_DURATION_SEC = 105.0
 
 TAKE_STYLES = [
     (
@@ -79,6 +81,10 @@ class SceneBeat(BaseModel):
     voiceover: str
     visual_prompt: str = ""
     camera_motion: str = "zoom_in"
+    weather: str = "day"
+    ui_overlay: str = "callout"
+    ui_label: str = ""
+    highlight_word: str = ""
     is_punchline: bool = False
     is_guest_entrance: bool = False
 
@@ -364,7 +370,14 @@ Return ONLY valid JSON:
 # Parallel Neural TTS (`edge-tts` with rate/pitch + 3 retries -> `pyttsx3`)
 # ---------------------------------------------------------------------------
 
-def _resolve_character_voice(char: dict[str, Any]) -> dict[str, str]:
+def _resolve_character_voice(char: dict[str, Any], locked_narrator: dict[str, str] | None = None) -> dict[str, str]:
+    role_low = f"{char.get('role', '')} {char.get('name', '')}".lower()
+    if locked_narrator and ("narrator" in role_low or "host" in role_low):
+        return {
+            "voice": str(locked_narrator.get("voice") or "hi-IN-MadhurNeural"),
+            "rate": str(locked_narrator.get("rate") or "+2%"),
+            "pitch": str(locked_narrator.get("pitch") or "+0Hz"),
+        }
     vp = char.get("voice_profile")
     if isinstance(vp, dict) and vp.get("voice"):
         return {
@@ -429,12 +442,13 @@ def _pyttsx3_fallback(text: str, out_mp3: Path, ffmpeg_path: str) -> str:
 async def _synthesize_scenes_parallel_async(
     tasks_spec: list[tuple[SceneBeat, dict[str, Any], Path]],
     ffmpeg_path: str,
+    locked_narrator: dict[str, str] | None = None,
     concurrency: int = 4,
 ) -> list[dict[str, Any]]:
     sem = asyncio.Semaphore(concurrency)
 
     async def _worker(beat: SceneBeat, char: dict[str, Any], out_mp3: Path) -> dict[str, Any]:
-        vp = _resolve_character_voice(char)
+        vp = _resolve_character_voice(char, locked_narrator=locked_narrator)
         async with sem:
             try:
                 engine_info = await _edge_tts_one(
@@ -468,6 +482,7 @@ def synthesize_scenes_parallel(
     out_dir: Path,
     take_number: int,
     ffmpeg_path: str,
+    locked_narrator: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Concurrently generate voiceover MP3s for all scenes using `asyncio.gather`."""
     default_char = next(iter(cast_map.values()))
@@ -475,7 +490,7 @@ def synthesize_scenes_parallel(
         (beat, cast_map.get(beat.character_id, default_char), out_dir / f"_vo_{take_number}_{beat.scene_number}.mp3")
         for beat in scenes
     ]
-    results = asyncio.run(_synthesize_scenes_parallel_async(tasks_spec, ffmpeg_path))
+    results = asyncio.run(_synthesize_scenes_parallel_async(tasks_spec, ffmpeg_path, locked_narrator=locked_narrator))
     for r in results:
         print(f"[tts] Scene {r['scene_number']:>2} | {r['character_name']:<16} -> {r['engine']} ({r['duration_sec']:.2f}s)")
     return results
@@ -677,6 +692,154 @@ def _draw_living_atmosphere(
             draw.ellipse([mx - 4, my - 4, mx + 4, my + 4], fill=(254, 243, 199))
 
 
+
+# ---------------------------------------------------------------------------
+# v6.0 Atmospheric Weather Shifts, Animated UI/Evidence Cards & Keyword Captions
+# ---------------------------------------------------------------------------
+
+def _draw_weather_and_lighting(
+    draw: ImageDraw.ImageDraw,
+    width: int,
+    height: int,
+    t_sec: float,
+    weather: str,
+    scene_num: int,
+) -> None:
+    w = (weather or "day").lower()
+    if w == "rain":
+        for i in range(28):
+            rx = int((i * 83 + scene_num * 37 + t_sec * 160) % (width + 80)) - 40
+            ry = int((i * 129 + t_sec * 780) % 1260)
+            draw.line([(rx, ry), (rx - 14, ry + 42)], fill=(186, 230, 253), width=3)
+    elif w == "snow":
+        for i in range(22):
+            sx = int((i * 97 + math.sin(t_sec * 1.5 + i) * 32) % width)
+            sy = int((i * 113 + t_sec * 130) % 1240)
+            r = 4 + (i % 3) * 2
+            draw.ellipse([sx - r, sy - r, sx + r, sy + r], fill=(241, 245, 249))
+    elif w == "wind":
+        for i in range(9):
+            wy = 260 + i * 105
+            wx = int((t_sec * (420 + i * 35) + i * 190) % (width + 320)) - 160
+            draw.line([(wx, wy), (wx + 120, wy - 6)], fill=(226, 232, 240), width=4)
+    elif w == "storm":
+        for i in range(34):
+            rx = int((i * 79 + t_sec * 240) % (width + 80)) - 40
+            ry = int((i * 119 + t_sec * 940) % 1260)
+            draw.line([(rx, ry), (rx - 20, ry + 52)], fill=(148, 163, 184), width=3)
+        # Brief crisp lightning flash once per ~3.2s
+        if (t_sec % 3.2) < 0.09:
+            lx = width // 2 + 210
+            draw.line([(lx, 120), (lx - 38, 340), (lx + 16, 360), (lx - 52, 610)], fill=(254, 249, 195), width=9)
+    elif w == "night_lamp":
+        draw.polygon([(140, 210), (310, 210), (470, 1250), (0, 1250)], fill=(254, 240, 138))
+        draw.ellipse([160, 186, 290, 250], fill=(254, 249, 195), outline=(30, 41, 59), width=4)
+    elif w == "spotlight":
+        draw.polygon([(width // 2 - 120, 130), (width // 2 + 120, 130), (width - 110, 1250), (110, 1250)], fill=(254, 243, 199))
+
+
+def _draw_evidence_ui_overlay(
+    draw: ImageDraw.ImageDraw,
+    width: int,
+    beat: SceneBeat,
+    progress: float,
+    accent_rgb: tuple[int, int, int],
+) -> None:
+    """Animated flat-vector evidence card (timeline | meter | map | comparison_bar | callout)."""
+    ui = (beat.ui_overlay or "callout").lower()
+    p = min(1.0, max(0.15, progress * 1.35))
+    ink = (15, 23, 42)
+    panel = (17, 24, 39)
+    cream = (248, 250, 252)
+    lbl_font = _load_font(24, bold=True)
+
+    # Compact upper-left evidence card (keeps character faces unobstructed!)
+    x0, y0, x1, y1 = 44, 260, 444, 386
+    draw.rounded_rectangle([x0, y0, x1, y1], radius=18, fill=panel, outline=accent_rgb, width=4)
+
+    if ui == "timeline":
+        draw.text((x0 + 18, y0 + 18), (beat.ui_label or "TIMELINE").upper()[:20], font=lbl_font, fill=accent_rgb)
+        ly = y0 + 78
+        draw.line([(x0 + 28, ly), (x1 - 28, ly)], fill=(71, 85, 105), width=6)
+        fill_x = int((x0 + 28) + ((x1 - 28) - (x0 + 28)) * p)
+        draw.line([(x0 + 28, ly), (fill_x, ly)], fill=accent_rgb, width=6)
+        for mx in range(x0 + 28, x1 - 20, 84):
+            done = mx <= fill_x
+            draw.ellipse([mx - 9, ly - 9, mx + 9, ly + 9], fill=accent_rgb if done else (51, 65, 85), outline=cream, width=2)
+    elif ui == "meter":
+        draw.text((x0 + 18, y0 + 18), (beat.ui_label or "EVIDENCE LEVEL").upper()[:20], font=lbl_font, fill=accent_rgb)
+        draw.rounded_rectangle([x0 + 22, y0 + 68, x1 - 22, y0 + 98], radius=14, fill=(30, 41, 59), outline=ink, width=2)
+        fw = int((x1 - x0 - 48) * p)
+        draw.rounded_rectangle([x0 + 24, y0 + 70, x0 + 24 + max(18, fw), y0 + 96], radius=12, fill=accent_rgb)
+    elif ui == "comparison_bar":
+        draw.text((x0 + 18, y0 + 14), (beat.ui_label or "CLUE COMPARE").upper()[:20], font=lbl_font, fill=accent_rgb)
+        w1 = int(280 * min(1.0, p * 0.65))
+        w2 = int(280 * min(1.0, p * 0.95))
+        draw.rounded_rectangle([x0 + 22, y0 + 54, x0 + 22 + max(24, w1), y0 + 76], radius=8, fill=(56, 189, 248))
+        draw.rounded_rectangle([x0 + 22, y0 + 88, x0 + 22 + max(24, w2), y0 + 110], radius=8, fill=accent_rgb)
+    elif ui == "map":
+        draw.text((x0 + 18, y0 + 16), (beat.ui_label or "LOCATION TRACE").upper()[:20], font=lbl_font, fill=accent_rgb)
+        pts = [(x0 + 40, y0 + 94), (x0 + 160, y0 + 68), (x0 + 275, y0 + 96), (x0 + 356, y0 + 64)]
+        draw.line(pts, fill=(71, 85, 105), width=5)
+        idx_cur = min(len(pts) - 1, int(p * (len(pts) - 0.01)))
+        px, py = pts[idx_cur]
+        pr = 12 + int(abs(math.sin(progress * 12)) * 5)
+        draw.ellipse([px - pr, py - pr, px + pr, py + pr], outline=accent_rgb, width=3)
+        draw.ellipse([px - 7, py - 7, px + 7, py + 7], fill=accent_rgb)
+    else:
+        draw.text((x0 + 18, y0 + 18), (beat.ui_label or f"CLUE #{beat.scene_number}").upper()[:20], font=lbl_font, fill=accent_rgb)
+        draw.text((x0 + 18, y0 + 64), f"BEAT {beat.scene_number}  •  ACTIVE", font=_load_font(26, bold=True), fill=cream)
+
+
+def _draw_highlighted_caption(
+    draw: ImageDraw.ImageDraw,
+    width: int,
+    chunk_text: str,
+    highlight_word: str,
+    sub_font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    accent_rgb: tuple[int, int, int],
+) -> None:
+    """Bottom-centered Hindi/Hinglish caption with crisp keyword highlighting."""
+    cream = (255, 247, 237)
+    ink = (15, 23, 42)
+    draw.rounded_rectangle([46, 1348, width - 46, 1656], radius=30, fill=(10, 12, 18))
+    draw.rounded_rectangle([46, 1348, width - 46, 1656], radius=30, outline=accent_rgb, width=4)
+
+    words = chunk_text.split()
+    if not words:
+        return
+    hw = (highlight_word or "").strip().lower().strip(".,!?")
+    if not hw:
+        # Highlight the punchiest/longest word automatically
+        hw = max(words, key=lambda w: len(re.sub(r"[^a-zA-Z0-9]", "", w))).lower().strip(".,!?")
+
+    # Group into up to 2 centered lines
+    lines: list[list[str]] = []
+    cur: list[str] = []
+    for w in words:
+        if len(" ".join([*cur, w])) > 18 and cur:
+            lines.append(cur)
+            cur = [w]
+        else:
+            cur.append(w)
+    if cur:
+        lines.append(cur)
+    lines = lines[:2]
+
+    line_h = 74
+    y_start = 1502 - ((len(lines) - 1) * line_h) // 2
+    for li, lwords in enumerate(lines):
+        full_line = " ".join(lwords)
+        total_w = draw.textlength(full_line, font=sub_font)
+        x_cur = (width - total_w) / 2.0
+        y_pos = y_start + li * line_h
+        for wi, w in enumerate(lwords):
+            clean_w = w.lower().strip(".,!?")
+            col = accent_rgb if clean_w == hw else cream
+            draw.text((x_cur, y_pos), w, font=sub_font, fill=col, anchor="lm", stroke_width=4, stroke_fill=ink)
+            piece = w + (" " if wi < len(lwords) - 1 else "")
+            x_cur += draw.textlength(piece, font=sub_font)
+
 # ---------------------------------------------------------------------------
 # Procedural Character Renderer (dynamic attributes + lip-sync + blink + motion)
 # ---------------------------------------------------------------------------
@@ -692,6 +855,8 @@ def _draw_procedural_character(
     t_sec: float,
     is_talking: bool,
     is_chai_pillar: bool,
+    scale_mult: float = 1.0,
+    gaze_dir: int = 0,
 ) -> None:
     """Draw any character dynamically from story_arcs.json attributes."""
     ink = (30, 20, 16)
@@ -705,7 +870,7 @@ def _draw_procedural_character(
     char_id = str(char.get("id", "")).lower()
 
     # Scale proportions cleanly by age group
-    scale = 0.84 if age_group == "kid" else (0.98 if age_group == "elder" else 1.0)
+    scale = (0.84 if age_group == "kid" else (0.98 if age_group == "elder" else 1.0)) * scale_mult
     head_r = int(146 * (1.06 if age_group == "kid" else 1.0) * scale)
     shoulder_w = int(188 * scale)
     body_h = int(385 * scale)
@@ -713,7 +878,8 @@ def _draw_procedural_character(
     # Living breathing bob + talking bounce + subtle head tilt
     breath_y = int(math.sin(t_sec * 2.6) * 5)
     talk_y = int(abs(math.sin(t_sec * 12.0)) * -10) if is_talking else 0
-    tilt_x = int(math.sin(t_sec * 5.8) * 6) if is_talking else 0
+    tilt_x = int(math.sin(t_sec * 5.8) * 6) if is_talking else int(math.sin(t_sec * 1.9) * 3)
+    cx = cx + int(math.sin(t_sec * 1.4) * (5 if is_talking else 3))
 
     head_y = base_y - body_h - int(head_r * 0.72) + breath_y + talk_y
     body_top = head_y + int(head_r * 0.84)
@@ -809,7 +975,7 @@ def _draw_procedural_character(
     else:
         er = int((28 if is_shock else 23) * scale)
         pr = int((7 if is_shock else 10) * scale)
-        px_off = 5 if is_smug else (-5 if is_think else 0)
+        px_off = gaze_dir * 6 if gaze_dir != 0 else (5 if is_smug else (-5 if is_think else 0))
         for ex in (lex, rex):
             draw.ellipse([ex - er, eye_y - er, ex + er, eye_y + er], fill=(255, 255, 255), outline=ink, width=5)
             draw.ellipse([ex - pr + px_off, eye_y - pr, ex + pr + px_off, eye_y + pr], fill=ink)
@@ -884,6 +1050,8 @@ def _render_scene_movie_clip(
     out_mp4: Path,
     episode_number: int | None = None,
     total_episodes: int = 10,
+    companions: list[dict[str, Any]] | None = None,
+    accent_hex: str = "#F59E0B",
 ) -> dict[str, Any]:
     """Stream animated 12fps RGB24 frames straight to FFmpeg stdin -> 24fps H.264 MP4."""
     duration = float(vo_info["duration_sec"])
@@ -903,7 +1071,7 @@ def _render_scene_movie_clip(
     footer_font = _load_font(30, bold=True)
     cream = (255, 247, 237)
     ink = (24, 16, 12)
-    accent = (245, 158, 11)
+    accent = _hex_to_rgb(accent_hex, (245, 158, 11))
     short_topic = textwrap.shorten(topic, width=32, placeholder="...")
     footer_label = story_bible.get("formats", {}).get(format_mode, {}).get("label", "CLIPS OF STORY").upper()
 
@@ -937,8 +1105,30 @@ def _render_scene_movie_clip(
             frame = bg_cache.copy()
             draw = ImageDraw.Draw(frame)
 
-            # 1. Living background particles/clouds/stars/steam
+            # 1. Living background + weather/lighting shift
             _draw_living_atmosphere(draw, width, t_sec, format_mode, beat.scene_number)
+            _draw_weather_and_lighting(draw, width, height, t_sec, beat.weather, beat.scene_number)
+
+            # 1b. Active Ensemble: render 1-2 live listening companion characters (never frozen!)
+            for c_idx, comp in enumerate((companions or [])[:2]):
+                comp_x = 185 if c_idx == 0 else width - 185
+                comp_gaze = 1 if c_idx == 0 else -1
+                comp_blink_p = 2.9 + c_idx * 0.65
+                comp_blinking = (t_sec % comp_blink_p) >= (comp_blink_p - 0.14)
+                _draw_procedural_character(
+                    draw=draw,
+                    char=comp,
+                    cx=comp_x,
+                    base_y=1248,
+                    expression="thinking" if beat.expression in ("surprised", "angry") else "happy",
+                    mouth_state="closed",
+                    blinking=comp_blinking,
+                    t_sec=t_sec + c_idx * 1.1,
+                    is_talking=False,
+                    is_chai_pillar=is_chai_pillar,
+                    scale_mult=0.66,
+                    gaze_dir=comp_gaze,
+                )
 
             # 2. Slide-in / walk-in entrance during first 0.45s (extra lively on guest entrance!)
             entrance_dur = 0.60 if beat.is_guest_entrance else 0.35
@@ -1001,22 +1191,12 @@ def _render_scene_movie_clip(
                 frame = frame.crop((x0, y0, x0 + cw, y0 + ch)).resize((width, height), Image.BILINEAR)
                 draw = ImageDraw.Draw(frame)
 
-            # 6. Pop-in word-synced safe-zone subtitle
+            # 5b. Animated UI/Evidence overlay card
+            _draw_evidence_ui_overlay(draw, width, beat, progress, accent)
+
+            # 6. Bottom-centered Hindi/Hinglish caption with keyword highlighting
             chunk_idx = min(len(chunks) - 1, int(progress * len(chunks)))
-            sub_text = "\n".join(textwrap.wrap(chunks[chunk_idx], width=22))
-            draw.rounded_rectangle([48, 1348, width - 48, 1660], radius=34, fill=(10, 10, 14))
-            draw.rounded_rectangle([48, 1348, width - 48, 1660], radius=34, outline=accent, width=4)
-            draw.multiline_text(
-                (width // 2, 1504),
-                sub_text,
-                font=sub_font,
-                fill=cream,
-                anchor="mm",
-                align="center",
-                spacing=12,
-                stroke_width=4,
-                stroke_fill=ink,
-            )
+            _draw_highlighted_caption(draw, width, chunks[chunk_idx], beat.highlight_word, sub_font, accent)
 
             draw.text((width // 2, 1785), f"{footer_label}  •  {short_topic}", font=footer_font, fill=(254, 243, 199), anchor="mm")
 
@@ -1050,9 +1230,10 @@ def _assemble_take_mp4(
 
     # Single fast mux pass: stream-copy H.264 video, mix VO + subtle synthesized ambient bed
     audio_filter = (
-        f"anoisesrc=c=pink:r=44100:d={total_duration:.2f}:a=0.008,lowpass=f=420[amb];"
-        f"[1:a]apad=pad_dur={total_duration:.2f},atrim=0:{total_duration:.2f},volume=1.0[vo];"
-        f"[vo][amb]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+        f"anoisesrc=c=pink:r=44100:d={total_duration:.2f}:a=0.015,lowpass=f=420[amb];"
+        f"[1:a]apad=pad_dur={total_duration:.2f},atrim=0:{total_duration:.2f},volume=1.0,asplit=2[vo_sc][vo_mix];"
+        f"[amb][vo_sc]sidechaincompress=threshold=0.03:ratio=8:attack=15:release=250[amb_ducked];"
+        f"[vo_mix][amb_ducked]amix=inputs=2:duration=first:dropout_transition=2[aout]"
     )
     cmd = [
         ffmpeg_path, "-y",
@@ -1091,6 +1272,9 @@ def create_shorts_run(
     width, height = cfg.parse_resolution()
     visual_mode = get_visual_mode()
     story_bible = load_story_bible()
+    series_bible = load_series_bible() or {}
+    locked_narrator = (brief or {}).get("narrator_voice") or series_bible.get("narrator_voice")
+    locked_accent = str(series_bible.get("caption_style", {}).get("highlight_color") or "#F59E0B")
 
     format_mode = str((brief or {}).get("content_pillar") or (brief or {}).get("format_mode") or "everyday_twist_fable").strip()
     episode_number = int((brief or {}).get("episode_number") or 0) or None
@@ -1121,17 +1305,21 @@ def create_shorts_run(
     for take in pkg.takes:
         take_num = take.take_number
         print(f"[creator] Parallel TTS for take_{take_num}.mp4 ({len(take.scenes)} scenes)...")
-        vo_results = synthesize_scenes_parallel(take.scenes, cast_map, run_dir, take_num, ffmpeg_path)
+        vo_results = synthesize_scenes_parallel(take.scenes, cast_map, run_dir, take_num, ffmpeg_path, locked_narrator=locked_narrator)
         audio_total = sum(float(r["duration_sec"]) for r in vo_results)
 
-        # Keep minimum 90s duration guard without distorting voice speed
+        # v6.0 90s target window diagnostic (85-105s, target ~92s)
         if audio_total < MIN_SHORT_DURATION_SEC:
-            pad_extra = (92.0 - audio_total) / max(1, len(vo_results))
+            print(f"[creator] Diagnostic: audio is {audio_total:.1f}s (< 85s floor); pacing beats smoothly to {TARGET_SHORT_DURATION_SEC:.0f}s.")
+            pad_extra = (TARGET_SHORT_DURATION_SEC - audio_total) / max(1, len(vo_results))
             for r in vo_results:
                 r["duration_sec"] = round(float(r["duration_sec"]) + pad_extra, 3)
-            total_duration = 92.0
+            total_duration = TARGET_SHORT_DURATION_SEC
+        elif audio_total > MAX_SHORT_DURATION_SEC:
+            print(f"[creator] Diagnostic: audio is {audio_total:.1f}s (> 105s target); capping at {min(MAX_SHORT_DURATION_SEC, float(cfg.max_duration_sec)):.1f}s.")
+            total_duration = min(MAX_SHORT_DURATION_SEC, float(cfg.max_duration_sec))
         else:
-            total_duration = min(min(MAX_SHORT_DURATION_SEC, float(cfg.max_duration_sec)), audio_total + 0.4)
+            total_duration = audio_total + 0.3
 
         print(f"[creator] Parallel rawvideo render ({max_workers} workers) for take_{take_num}.mp4...")
         default_char = cast_characters[0]
@@ -1153,6 +1341,8 @@ def create_shorts_run(
                     run_dir / f"_sc_{take_num}_{beat.scene_number}.mp4",
                     episode_number,
                     total_episodes,
+                    [c for cid, c in cast_map.items() if cid != beat.character_id][:2],
+                    locked_accent,
                 ): beat.scene_number
                 for i, beat in enumerate(take.scenes)
             }
@@ -1188,7 +1378,7 @@ def create_shorts_run(
                 "tts_source": vo_results[0]["engine"] if vo_results else "edge-tts",
                 "voice_log": [{k: v for k, v in r.items() if k != "mp3_path"} for r in vo_results],
                 "audio_safety": "copyright_safe_neural_tts_and_synthesized_ambience",
-                "media_source": f"procedural_movie_v5:{format_mode}",
+                "media_source": f"procedural_movie_v6:{format_mode}",
                 "visual_mode": visual_mode,
                 "file_size_bytes": out_mp4.stat().st_size,
             }
@@ -1197,7 +1387,7 @@ def create_shorts_run(
     elapsed = round(time.perf_counter() - t_start, 2)
     run_meta = {
         "run_id": actual_run_id,
-        "engine_version": "5.0",
+        "engine_version": "6.0",
         "channel_name": cfg.channel_name,
         "channel_handle": cfg.channel_handle,
         "channel_id": cfg.channel_id,
