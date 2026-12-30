@@ -49,6 +49,8 @@ class TakeScore(BaseModel):
     duration_sec: float = 0.0
     duration_ok: bool = True
     copyright_safe: bool = True
+    all_ages_appeal: int = Field(default=90, ge=0, le=100)
+    novelty_check: int = Field(default=90, ge=0, le=100)
     safety_notes: str = "OK"
     total_score: float = Field(ge=0, le=100)
     critique: str
@@ -120,6 +122,27 @@ def _append_lesson(decision: dict[str, Any], meta: dict[str, Any]) -> None:
                 lessons.setdefault("retired_hooks", []).append(str(take_match["hook"])[:120])
     lessons["weak_hooks"] = lessons["weak_hooks"][-12:]
     lessons["retired_hooks"] = list(dict.fromkeys(lessons["retired_hooks"]))[-15:]
+
+    # Update winner_dna (top pillars, hook patterns, pacing, spin-off ideas)
+    dna = lessons.setdefault("winner_dna", {
+        "top_pillars": {},
+        "hook_patterns": [],
+        "avg_winning_duration_sec": 105.0,
+        "spin_off_ideas": [],
+    })
+    tp = dna.setdefault("top_pillars", {})
+    tp[fmt] = int(tp.get(fmt, 0)) + 1
+    win_take = next((t for t in meta.get("takes", []) if t.get("file") == decision["winner"]), None)
+    if win_take and win_take.get("hook"):
+        dna.setdefault("hook_patterns", []).append(str(win_take["hook"])[:120])
+        dna["hook_patterns"] = list(dict.fromkeys(dna["hook_patterns"]))[-10:]
+    prev_dur = float(dna.get("avg_winning_duration_sec", 105.0))
+    win_dur = float(decision.get("winner_duration_sec") or prev_dur)
+    dna["avg_winning_duration_sec"] = round((prev_dur * 0.7) + (win_dur * 0.3), 1)
+    spin_off_dna = str(decision.get("spin_off_idea") or "").strip()
+    if spin_off_dna:
+        dna.setdefault("spin_off_ideas", []).append(spin_off_dna[:140])
+        dna["spin_off_ideas"] = dna["spin_off_ideas"][-10:]
 
     # Queue spin-off mutations from top-scoring runs
     if decision.get("winner_score", 0) >= 85 and meta.get("topic"):
@@ -201,6 +224,7 @@ Evaluate each take 0-100 on:
 5. `originality_safety`: STRICT originality, zero copied movie dialogue, zero copyrighted music/IP, zero mass-produced template feel (weight 15%).
 
 Set `copyright_safe` to `false` if you detect copied dialogue, copyrighted music references, watermarks, or TV-show clones.
+Also score `all_ages_appeal` (0-100: penalize overly niche slang or mature/dark themes) and `novelty_check` (0-100: penalize repeating recent pillars, hooks, or premises).
 
 Takes:
 {json.dumps(verified_takes, indent=2)}
@@ -252,7 +276,18 @@ Return ONLY valid JSON:
         # Novelty/repetition penalty if take reuses a retired hook
         take_entry = next((t for t in takes if t.get("file") == s.take_file), {})
         hook_low = str(take_entry.get("hook", "")).lower()
-        novelty_penalty = 8.0 if (hook_low and any(rh and rh in hook_low for rh in retired_hooks)) else 0.0
+        recent_5_pillars = lessons_mem.get("recent_formats", [])[:5]
+        cur_pillar = str(meta.get("content_pillar") or meta.get("format_mode") or "")
+        novelty_penalty = 0.0
+        if hook_low and any(rh and rh in hook_low for rh in retired_hooks):
+            novelty_penalty += 8.0
+        if cur_pillar and cur_pillar in recent_5_pillars[:2]:
+            novelty_penalty += 6.0
+        if s.novelty_check < 70:
+            novelty_penalty += 5.0
+        if s.all_ages_appeal < 70:
+            novelty_penalty += 6.0
+            s.safety_notes = f"{s.safety_notes}; low all_ages_appeal ({s.all_ages_appeal})"
         if novelty_penalty > 0:
             s.safety_notes = f"{s.safety_notes}; repetition penalty (-8.0)"
         s.retention_pacing = s.twist_payoff

@@ -4,6 +4,15 @@
   "channel_handle": "@STORYMASTERZAID",
   "channel_id": "UCn2_fCacaM4v8gK5wHChBQQ",
   "niche": "storytelling_and_clips",
+  "audience_profile": "universal_all_ages_family_safe",
+  "content_pillars": [
+    { "id": "everyday_twist_fable", "weight": 0.20 },
+    { "id": "what_if_scenario", "weight": 0.20 },
+    { "id": "micro_documentary", "weight": 0.20 },
+    { "id": "clue_mystery_riddle", "weight": 0.15 },
+    { "id": "heartwarming_moment", "weight": 0.15 },
+    { "id": "raju_chai_corner", "weight": 0.10 }
+  ],
   "takes_per_short": 3,
   "auto_publish": false,
   "default_privacy": "private",

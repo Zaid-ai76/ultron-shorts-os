@@ -32,6 +32,11 @@ T = TypeVar("T")
 load_dotenv(ROOT_DIR / ".env")
 
 
+class ContentPillar(BaseModel):
+    id: str
+    weight: float = Field(gt=0, le=1.0)
+
+
 class ChannelConfig(BaseModel):
     """Strictly typed YouTube Shorts channel configuration."""
 
@@ -40,6 +45,8 @@ class ChannelConfig(BaseModel):
     channel_handle: str
     channel_id: str
     niche: str = "storytelling_and_clips"
+    audience_profile: str = "universal_all_ages_family_safe"
+    content_pillars: list[ContentPillar] = Field(default_factory=list)
     takes_per_short: int = Field(default=3, ge=1, le=5)
     auto_publish: bool = False
     default_privacy: str = "private"

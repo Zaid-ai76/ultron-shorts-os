@@ -48,16 +48,16 @@ VOICE_PROFILES = [
 
 TAKE_STYLES = [
     (
-        "hook_first_fast",
-        "Punchy 3-second curiosity hook, brisk conflict escalation, mid-story re-hook around ~45s, sharp twist & loop ending.",
+        "proven_format",
+        "Classic 3-second curiosity hook, brisk conflict escalation, mid-story re-hook around ~45s, satisfying twist & loop ending.",
     ),
     (
-        "story_arc_build",
-        "Vibrant 10-14 scene storytelling arc fitting the chosen format_mode, sharp banter/tension, memorable payoff.",
+        "perspective_twist",
+        "Tell the SAME premise from an unexpected alternate point of view or side character's perspective for fresh surprise.",
     ),
     (
-        "wildcard_experimental",
-        "EXPERIMENTAL WILDCARD: Break the usual pattern! Try reverse-chronology, POV flip, rapid debate twist, or unexpected tone shift.",
+        "experimental_wildcard",
+        "EXPERIMENTAL WILDCARD: Break the usual pattern! Try reverse-chronology, clue countdown, rapid Q&A twist, or interactive viewer pause.",
     ),
 ]
 
@@ -562,60 +562,84 @@ def _draw_non_chai_background(
     sky_teal = _hex_to_rgb(palette.get("sky_teal", "#0EA5E9"))
     mint = _hex_to_rgb(palette.get("mint_accent", "#10B981"))
 
-    if format_mode == "myth_vs_reality":
-        # Crisp split crimson vs emerald myth-busting backdrop
-        top_c = (153, 27, 27) if scene_num % 2 == 1 else (6, 95, 70)
-        bot_c = (30, 41, 59) if not is_punchline else (15, 23, 42)
+    if format_mode == "what_if_scenario":
+        # Cosmic/blueprint indigo & teal geometric grid + glowing rings
         for y in range(0, height, 2):
-            draw.rectangle([0, y, width, y + 2], fill=_blend(top_c, bot_c, y / max(1, height - 1)))
-        split_col = mint if scene_num % 2 == 0 else (239, 68, 68)
-        draw.polygon([(width, 0), (width, 620), (0, 880), (0, 0)], fill=_blend(top_c, split_col, 0.28))
-        draw.rectangle([0, 0, width, 150], fill=(15, 23, 42))
-        label = "MYTH" if scene_num % 2 == 1 else "REALITY"
-        draw.text((width // 2, 75), f"{label} CHECK", font=_load_font(48, bold=True), fill=cream, anchor="mm")
-    elif format_mode == "street_debate":
-        # Energetic diagonal VS arena backdrop
-        left_c = (29, 78, 216) if not is_punchline else night
-        right_c = terracotta if scene_num % 2 == 1 else saffron
-        draw.rectangle([0, 0, width, height], fill=left_c)
-        draw.polygon([(width // 2 - 120, 0), (width, 0), (width, height), (width // 2 + 120, height)], fill=right_c)
-        draw.line([(width // 2 - 120, 0), (width // 2 + 120, height)], fill=cream, width=14)
-        draw.rectangle([0, 0, width, 148], fill=(15, 23, 42))
-        draw.text((width // 2, 74), "SIDE A   VS   SIDE B", font=_load_font(44, bold=True), fill=saffron, anchor="mm")
-    elif format_mode == "what_if_scenario":
-        # Vibrant cosmic indigo & teal geometric grid + glowing rings
-        for y in range(0, height, 2):
-            draw.rectangle([0, y, width, y + 2], fill=_blend((17, 24, 39), (14, 116, 144), y / max(1, height - 1)))
-        for gx in range(0, width, 120):
+            draw.rectangle([0, y, width, y + 2], fill=_blend((15, 23, 42), (14, 116, 144), y / max(1, height - 1)))
+        for gx in range(0, width, 108):
             draw.line([(gx, 0), (gx, height)], fill=(30, 64, 100), width=2)
-        for gy in range(0, height, 120):
+        for gy in range(0, height, 108):
             draw.line([(0, gy), (width, gy)], fill=(30, 64, 100), width=2)
         cx, cy = width // 2, 740
-        for r in (480, 370, 260):
+        for r in (480, 360, 240):
             draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(56, 189, 248), width=4)
-        for i in range(14):
+        for i in range(16):
             sx = (i * 193 + scene_num * 37) % width
             sy = (i * 149 + 180) % 680
             draw.ellipse([sx - 4, sy - 4, sx + 4, sy + 4], fill=(254, 240, 138))
-        draw.rectangle([0, 0, width, 148], fill=(15, 23, 42))
+        draw.rectangle([0, 0, width, 148], fill=(9, 14, 28))
         draw.text((width // 2, 74), "WHAT IF...?", font=_load_font(48, bold=True), fill=(56, 189, 248), anchor="mm")
-    else:
-        # twist_micro_drama: cinematic evening skyline + spotlight + film bar
-        top_c, bot_c = ((30, 27, 75), (88, 28, 135)) if is_punchline else ((15, 23, 42), (51, 65, 85))
+    elif format_mode == "micro_documentary":
+        # Vintage map / parchment paper theme with sepia border & compass rose
+        parch_top, parch_bot = (245, 232, 199), (217, 191, 142)
+        sepia = (92, 61, 30)
+        for y in range(0, height, 2):
+            draw.rectangle([0, y, width, y + 2], fill=_blend(parch_top, parch_bot, y / max(1, height - 1)))
+        # Subtle latitude/longitude grid lines
+        for gx in range(90, width, 150):
+            draw.line([(gx, 140), (gx, 1250)], fill=(180, 150, 105), width=2)
+        for gy in range(220, 1250, 150):
+            draw.line([(0, gy), (width, gy)], fill=(180, 150, 105), width=2)
+        # Compass rose motif upper right
+        rx, ry = width - 150, 390
+        draw.ellipse([rx - 74, ry - 74, rx + 74, ry + 74], outline=sepia, width=5)
+        draw.polygon([(rx, ry - 66), (rx + 16, ry), (rx, ry + 66), (rx - 16, ry)], fill=sepia)
+        draw.polygon([(rx - 66, ry), (rx, ry - 16), (rx + 66, ry), (rx, ry + 16)], fill=(180, 83, 9))
+        draw.rectangle([28, 28, width - 28, 1226], outline=sepia, width=6)
+        draw.rectangle([0, 0, width, 142], fill=sepia)
+        draw.text((width // 2, 71), "MICRO DOCUMENTARY", font=_load_font(42, bold=True), fill=parch_top, anchor="mm")
+    elif format_mode == "clue_mystery_riddle":
+        # Dark-navy spotlight detective theme with magnifying glass & subtle ? clues
+        top_c, bot_c = (15, 23, 42), (30, 41, 59)
         for y in range(0, height, 2):
             draw.rectangle([0, y, width, y + 2], fill=_blend(top_c, bot_c, y / max(1, height - 1)))
-        # Spotlight cone behind character
-        draw.polygon([(width // 2 - 110, 0), (width // 2 + 110, 0), (width - 60, 1280), (60, 1280)], fill=_blend(bot_c, saffron, 0.22))
-        # Minimal night skyline silhouette
-        skyline = [(0, 910, 150), (130, 820, 180), (295, 940, 150), (430, 790, 210), (620, 860, 180), (790, 770, 190), (960, 890, 140)]
-        for bx, by, bw in skyline:
-            draw.rectangle([bx, by, bx + bw, 1280], fill=(15, 23, 42), outline=(30, 41, 59), width=3)
-            for wx in range(bx + 24, bx + bw - 30, 46):
-                for wy in range(by + 36, 1210, 72):
-                    if (wx + wy + scene_num) % 4 == 0:
-                        draw.rectangle([wx, wy, wx + 18, wy + 28], fill=(254, 240, 138))
+        draw.polygon([(width // 2 - 120, 0), (width // 2 + 120, 0), (width - 70, 1250), (70, 1250)], fill=(45, 58, 86))
+        # Subtle ? marks
+        q_font = _load_font(76, bold=True)
+        for qx, qy in ((140, 440), (width - 140, 480), (190, 920)):
+            draw.text((qx, qy), "?", font=q_font, fill=(71, 85, 105), anchor="mm")
+        # Magnifying glass accent
+        mx, my = width - 165, 360
+        draw.ellipse([mx - 54, my - 54, mx + 54, my + 54], outline=(250, 204, 21), width=10)
+        draw.line([(mx + 38, my + 38), (mx + 92, my + 92)], fill=(250, 204, 21), width=12)
+        draw.rectangle([0, 0, width, 142], fill=(9, 13, 24))
+        draw.text((width // 2, 71), "CLUE  •  MYSTERY  •  RIDDLE", font=_load_font(38, bold=True), fill=(250, 204, 21), anchor="mm")
+    elif format_mode == "heartwarming_moment":
+        # Warm sunrise coral-peach-amber horizon with radiant morning beams
+        for y in range(0, height, 2):
+            t = y / max(1, height - 1)
+            col = _blend((254, 215, 170), (249, 115, 22), t) if t < 0.55 else _blend((249, 115, 22), (194, 65, 12), (t - 0.55) / 0.45)
+            draw.rectangle([0, y, width, y + 2], fill=col)
+        # Radiant sun behind hero
+        sx, sy = width // 2, 860
+        for r in (410, 310, 210):
+            draw.ellipse([sx - r, sy - r, sx + r, sy + r], fill=_blend((254, 243, 199), (251, 146, 60), r / 520))
+        draw.rectangle([0, 0, width, 142], fill=(154, 52, 18))
+        draw.text((width // 2, 71), "HEARTWARMING STORY", font=_load_font(40, bold=True), fill=cream, anchor="mm")
+    elif format_mode == "everyday_twist_fable":
+        # Warm sunlit storybook hills & golden-coral frame
+        for y in range(0, height, 2):
+            draw.rectangle([0, y, width, y + 2], fill=_blend((254, 249, 195), (253, 186, 116), y / max(1, height - 1)))
+        draw.ellipse([-180, 920, width // 2 + 180, 1480], fill=(134, 239, 172), outline=ink, width=4)
+        draw.ellipse([width // 2 - 140, 880, width + 220, 1480], fill=(74, 222, 128), outline=ink, width=4)
+        draw.rectangle([0, 0, width, 142], fill=(120, 53, 15))
+        draw.text((width // 2, 71), "EVERYDAY TWIST FABLE", font=_load_font(40, bold=True), fill=(254, 243, 199), anchor="mm")
+    else:
+        # Clean generic fallback skyline
+        for y in range(0, height, 2):
+            draw.rectangle([0, y, width, y + 2], fill=_blend((15, 23, 42), (51, 65, 85), y / max(1, height - 1)))
         draw.rectangle([0, 0, width, 138], fill=(9, 11, 16))
-        draw.text((width // 2, 69), "MICRO-DRAMA  •  CLIPS OF STORY", font=_load_font(34, bold=True), fill=saffron, anchor="mm")
+        draw.text((width // 2, 69), "CLIPS OF STORY", font=_load_font(40, bold=True), fill=saffron, anchor="mm")
 
     # Subtle bottom frame band (keeps safe zone super clean)
     draw.rectangle([0, 1250, width, height], fill=(15, 23, 42), outline=ink, width=6)
@@ -1149,6 +1173,8 @@ def create_shorts_run(
         "aspect_ratio": cfg.aspect_ratio,
         "visual_mode": visual_mode,
         "format_mode": format_mode,
+        "content_pillar": format_mode,
+        "audience_profile": cfg.audience_profile,
         "story_bible_version": story_bible.get("bible_version", "1.0"),
         "topic": pkg.topic,
         "angle": pkg.angle,
