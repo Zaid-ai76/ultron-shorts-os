@@ -2,8 +2,8 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Ultron Shorts OS — CLIPS OF STORY",
-  description: "YouTube Shorts studio dashboard for @STORYMASTERZAID",
+  title: "Ultron Shorts OS v3.0 — Studio Mission Control",
+  description: "All-ages YouTube Shorts Studio Mission Control for CLIPS OF STORY (@STORYMASTERZAID)",
 };
 
 export default function RootLayout({

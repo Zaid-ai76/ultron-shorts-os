@@ -9,6 +9,19 @@ export const QUOTA_LOG_PATH = path.join(OUTPUT_DIR, "quota_log.json");
 export const ANALYTICS_PATH = path.join(OUTPUT_DIR, "analytics_snapshot.json");
 export const TRENDS_PATH = path.join(OUTPUT_DIR, "trends.json");
 export const AGENT_LOGS_PATH = path.join(OUTPUT_DIR, "agent_logs.json");
+export const STORY_ARCS_PATH = path.join(OUTPUT_DIR, "story_arcs.json");
+
+export interface ActiveArc {
+  arc_id: string;
+  title: string;
+  premise?: string;
+  pillar?: string;
+  episode_number: number;
+  total_episodes: number;
+  open_loops?: string[];
+  recap_summary?: string;
+  status?: string;
+}
 
 export interface ChannelConfig {
   mode: string;
@@ -53,6 +66,14 @@ export interface TakeScore {
   visual_match?: number;
   visual_story_clarity?: number;
   originality_safety: number;
+  standalone_clarity?: number;
+  arc_progression?: number;
+  all_ages_appeal?: number;
+  novelty_check?: number;
+  duration_sec?: number;
+  duration_ok?: boolean;
+  copyright_safe?: boolean;
+  safety_notes?: string;
   total_score: number;
   critique: string;
 }
@@ -60,9 +81,22 @@ export interface TakeScore {
 export interface JudgeDecision {
   run_id: string;
   topic: string;
+  pillar?: string;
+  arc_id?: string;
+  arc_title?: string;
+  episode_number?: number;
+  total_episodes?: number;
   winner: string;
   winner_file: string;
   winner_score: number;
+  winner_duration_sec?: number;
+  duration_ok?: boolean;
+  copyright_safe?: boolean;
+  originality_safety_score?: number;
+  safety_notes?: string;
+  seo_title?: string;
+  seo_tags?: string[];
+  pinned_comment?: string;
   reason: string;
   scores: TakeScore[];
   judged_at: string;
@@ -76,6 +110,8 @@ export interface PublishResult {
   shorts_url: string;
   studio_url: string;
   title: string;
+  tags?: string[];
+  pinned_comment?: string;
   privacy_status: string;
   uploaded_at: string;
   published_live_at?: string | null;
@@ -365,17 +401,37 @@ export function getAnalyticsSnapshotLocal(): AnalyticsSnapshot | null {
   return readJson<AnalyticsSnapshot>(ANALYTICS_PATH);
 }
 
+export function getActiveArcLocal(): ActiveArc | null {
+  const raw = readJson<{ active_arc?: ActiveArc | null }>(STORY_ARCS_PATH);
+  return raw?.active_arc ?? null;
+}
+
+function deriveArcFromRuns(runs: RunSummary[]): ActiveArc | null {
+  const match = runs.find((r) => r.arc_id && r.episode_number);
+  if (!match || !match.arc_id || !match.episode_number) return null;
+  return {
+    arc_id: match.arc_id,
+    title: match.meta?.arc_title ?? match.decision?.arc_title ?? match.topic,
+    pillar: match.pillar,
+    episode_number: match.episode_number,
+    total_episodes: match.total_episodes ?? 10,
+    status: "active",
+  };
+}
+
 export async function getOverviewData() {
   const channel = getChannelConfig();
   const sb = getSupabaseServerClient();
   const todayKey = new Date().toISOString().slice(0, 10);
 
   if (!sb) {
+    const runs = listRunsLocal();
     return {
       source: "local" as const,
       channel,
       quota: getQuotaSummaryLocal(),
-      runs: listRunsLocal(),
+      runs,
+      activeArc: getActiveArcLocal() ?? deriveArcFromRuns(runs),
       trends: getTrendsLocal(),
       agentLogs: getAgentLogsLocal(),
       analytics: getAnalyticsSnapshotLocal(),
@@ -449,11 +505,13 @@ export async function getOverviewData() {
         }
       : getQuotaSummaryLocal();
 
+    const resolvedRuns = runs.length > 0 ? runs : listRunsLocal();
     return {
       source: "supabase" as const,
       channel,
       quota,
-      runs: runs.length > 0 ? runs : listRunsLocal(),
+      runs: resolvedRuns,
+      activeArc: getActiveArcLocal() ?? deriveArcFromRuns(resolvedRuns),
       trends: trends.length > 0 ? trends : getTrendsLocal(),
       agentLogs: agentLogs.length > 0 ? agentLogs : getAgentLogsLocal(),
       analytics: (qRow?.analytics as AnalyticsSnapshot | null) ?? getAnalyticsSnapshotLocal(),
@@ -461,11 +519,13 @@ export async function getOverviewData() {
       authRequired: Boolean(process.env.DASHBOARD_API_TOKEN?.trim()),
     };
   } catch {
+    const fallbackRuns = listRunsLocal();
     return {
       source: "local" as const,
       channel,
       quota: getQuotaSummaryLocal(),
-      runs: listRunsLocal(),
+      runs: fallbackRuns,
+      activeArc: getActiveArcLocal() ?? deriveArcFromRuns(fallbackRuns),
       trends: getTrendsLocal(),
       agentLogs: getAgentLogsLocal(),
       analytics: getAnalyticsSnapshotLocal(),
