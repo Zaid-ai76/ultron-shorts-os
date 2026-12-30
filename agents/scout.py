@@ -1,7 +1,8 @@
-"""Scout Agent: collects trending story signals from Google Trends RSS, Reddit JSON, and YouTube RSS.
+"""Scout Agent v2.0: Global Trend Radar & Original Trend-Maker.
 
-Saves scored candidates to `output/trends.json` and optionally upserts them into
-Supabase table `trends` when `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are set.
+- Pulls Google Trends RSS for India (`IN`) and Global (`US`) plus YouTube RSS.
+- Reddit `hot.json` is disabled (403 Blocked on automated requests).
+- Labels every candidate with `trend_angle`: `"riding_trend"` or `"new_trend_format"`.
 """
 
 from __future__ import annotations
@@ -36,8 +37,19 @@ STORY_BOOST_KEYWORDS = {
     "shop", "money", "bill", "trick", "hack", "discount", "free", "wait", "twist",
     "shocked", "mistake", "clever", "smart", "neighbour", "neighbor", "uncle", "aunty",
     "auto", "metro", "train", "food", "cricket", "festival", "phone", "wifi", "rent",
-    "bargain", "deal", "indian", "jugaad", "life", "why", "secret", "truth",
+    "bargain", "deal", "indian", "jugaad", "life", "why", "secret", "truth", "viral",
+    "challenge", "price", "scam", "rule",
 }
+
+# Original recurring challenge / catchphrase formats ("new_trend_format")
+NEW_TREND_FORMATS = [
+    "Ek Cup Chai Challenge: 100 Rupee Smart Test",
+    "Raju Ka Golden Rule: Free Chai Only If You Beat This Riddle",
+    "Seth Ji Ka Secret Register: Who Owes The Most Chai?",
+    "60 Second Street Debate: Office Boss vs Chaiwala Logic",
+    "Ulta Bill Twist: Jab Discount Se Bill Double Ho Gaya",
+    "Chai Corner Lie Detector: Catch Seth Ji's Biggest Bluff",
+]
 
 
 def _is_safe_title(title: str) -> bool:
@@ -45,24 +57,29 @@ def _is_safe_title(title: str) -> bool:
     return not any(word in low for word in UNSAFE_KEYWORDS)
 
 
-def _score_candidate(title: str, source: str, extra_score: int = 0) -> int:
+def _score_candidate(title: str, source: str, trend_angle: str) -> int:
     low = title.lower()
-    score = 45 + extra_score
+    score = 50
 
-    if source.startswith("google_trends"):
+    if source.startswith("google_trends_in"):
         score += 18
-    elif source.startswith("reddit"):
-        score += 14
+    elif source.startswith("google_trends_us"):
+        score += 15
+    elif source == "trend_maker_format":
+        score += 22
     elif source == "youtube_rss":
         score += 8
 
+    if trend_angle == "new_trend_format":
+        score += 6
+
     hits = sum(1 for kw in STORY_BOOST_KEYWORDS if kw in low)
-    score += min(24, hits * 6)
+    score += min(20, hits * 5)
 
     word_count = len(title.split())
     if 3 <= word_count <= 12:
-        score += 10
-    elif word_count > 20:
+        score += 8
+    elif word_count > 18:
         score -= 8
 
     return max(0, min(100, score))
@@ -72,8 +89,9 @@ def _normalize_key(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
 
 
-def _fetch_google_trends_rss(geo: str = "IN", limit: int = 12) -> list[dict[str, Any]]:
+def _fetch_google_trends_rss(geo: str, limit: int = 12) -> list[dict[str, Any]]:
     url = f"https://trends.google.com/trending/rss?geo={geo}"
+    source_name = f"google_trends_{geo.lower()}"
     results: list[dict[str, Any]] = []
     try:
         resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=12)
@@ -87,9 +105,10 @@ def _fetch_google_trends_rss(geo: str = "IN", limit: int = 12) -> list[dict[str,
             results.append(
                 {
                     "title": title,
-                    "source": f"google_trends_{geo.lower()}",
+                    "source": source_name,
+                    "trend_angle": "riding_trend",
                     "url": link,
-                    "score": _score_candidate(title, f"google_trends_{geo.lower()}"),
+                    "score": _score_candidate(title, source_name, "riding_trend"),
                     "captured_at": utc_now_iso(),
                 }
             )
@@ -98,38 +117,7 @@ def _fetch_google_trends_rss(geo: str = "IN", limit: int = 12) -> list[dict[str,
     return results
 
 
-def _fetch_reddit_json(subreddit: str, limit: int = 12) -> list[dict[str, Any]]:
-    url = f"https://www.reddit.com/r/{subreddit}/hot.json?limit={limit}"
-    results: list[dict[str, Any]] = []
-    try:
-        resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=12)
-        resp.raise_for_status()
-        children = resp.json().get("data", {}).get("children", [])
-        for child in children:
-            post = child.get("data", {})
-            if post.get("over_18") or post.get("stickied"):
-                continue
-            title = str(post.get("title", "")).strip()
-            if not title or not _is_safe_title(title):
-                continue
-            ups = int(post.get("ups", 0))
-            ups_boost = min(15, ups // 500)
-            permalink = post.get("permalink", "")
-            results.append(
-                {
-                    "title": title[:140],
-                    "source": f"reddit_r_{subreddit.lower()}",
-                    "url": f"https://www.reddit.com{permalink}" if permalink else "",
-                    "score": _score_candidate(title, f"reddit_r_{subreddit.lower()}", extra_score=ups_boost),
-                    "captured_at": utc_now_iso(),
-                }
-            )
-    except Exception as exc:
-        print(f"[scout] Reddit r/{subreddit} skipped: {exc}")
-    return results
-
-
-def _fetch_youtube_rss(channel_id: str, limit: int = 8) -> list[dict[str, Any]]:
+def _fetch_youtube_rss(channel_id: str, limit: int = 10) -> list[dict[str, Any]]:
     url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
     results: list[dict[str, Any]] = []
     try:
@@ -147,8 +135,9 @@ def _fetch_youtube_rss(channel_id: str, limit: int = 8) -> list[dict[str, Any]]:
                 {
                     "title": title,
                     "source": "youtube_rss",
+                    "trend_angle": "riding_trend",
                     "url": link,
-                    "score": _score_candidate(title, "youtube_rss"),
+                    "score": _score_candidate(title, "youtube_rss", "riding_trend"),
                     "captured_at": utc_now_iso(),
                     "is_own_channel": True,
                 }
@@ -156,6 +145,20 @@ def _fetch_youtube_rss(channel_id: str, limit: int = 8) -> list[dict[str, Any]]:
     except Exception as exc:
         print(f"[scout] YouTube RSS ({channel_id}) skipped: {exc}")
     return results
+
+
+def _build_trend_maker_candidates() -> list[dict[str, Any]]:
+    return [
+        {
+            "title": title,
+            "source": "trend_maker_format",
+            "trend_angle": "new_trend_format",
+            "url": "",
+            "score": _score_candidate(title, "trend_maker_format", "new_trend_format"),
+            "captured_at": utc_now_iso(),
+        }
+        for title in NEW_TREND_FORMATS
+    ]
 
 
 def _upsert_supabase_trends(candidates: list[dict[str, Any]], channel_id: str) -> None:
@@ -192,16 +195,14 @@ def _upsert_supabase_trends(candidates: list[dict[str, Any]], channel_id: str) -
 
 
 def run_scout(cfg: ChannelConfig | None = None, run_id: str | None = None) -> dict[str, Any]:
-    """Collect, score, deduplicate, and persist trending candidates to output/trends.json."""
+    """Collect global + India Google Trends RSS, YouTube RSS, and original trend-maker formats."""
     cfg = cfg or load_channel_config()
-    emit_event("scout", "started", f"Scanning trends for {cfg.channel_handle}", run_id=run_id)
+    emit_event("scout", "started", f"Scanning global/IN trends & formats for {cfg.channel_handle}", run_id=run_id)
 
     raw_items: list[dict[str, Any]] = []
     raw_items.extend(_fetch_google_trends_rss("IN"))
-    if len(raw_items) < 5:
-        raw_items.extend(_fetch_google_trends_rss("US"))
-    raw_items.extend(_fetch_reddit_json("india"))
-    raw_items.extend(_fetch_reddit_json("AskReddit"))
+    raw_items.extend(_fetch_google_trends_rss("US"))
+    raw_items.extend(_build_trend_maker_candidates())
     own_videos = _fetch_youtube_rss(cfg.channel_id)
 
     seen: set[str] = set()
@@ -225,14 +226,16 @@ def run_scout(cfg: ChannelConfig | None = None, run_id: str | None = None) -> di
     TRENDS_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     _upsert_supabase_trends(candidates, cfg.channel_id)
 
+    riding = sum(1 for c in candidates if c.get("trend_angle") == "riding_trend")
+    new_fmt = sum(1 for c in candidates if c.get("trend_angle") == "new_trend_format")
     emit_event(
         "scout",
         "completed",
-        f"Collected {len(candidates)} scored trend candidates and {len(own_videos)} own-channel RSS items.",
+        f"Saved {len(candidates)} candidates ({riding} riding_trend, {new_fmt} new_trend_format) + {len(own_videos)} YT RSS items.",
         run_id=run_id,
-        meta={"candidate_count": len(candidates), "top_score": candidates[0]["score"] if candidates else 0},
+        meta={"candidate_count": len(candidates), "riding_trend": riding, "new_trend_format": new_fmt},
     )
-    print(f"[scout] Saved {len(candidates[:30])} trend candidates -> {TRENDS_PATH}")
+    print(f"[scout] Saved {len(candidates[:30])} candidates ({riding} riding, {new_fmt} new format) -> {TRENDS_PATH}")
     return payload
 
 

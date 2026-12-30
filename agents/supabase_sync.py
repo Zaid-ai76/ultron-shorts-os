@@ -105,6 +105,38 @@ def upload_run_media(run_dir: Path, max_cache_images: int = 12) -> dict[str, str
     return uploaded
 
 
+def _post_with_schema_drift_retry(
+    endpoint: str,
+    headers: dict[str, str],
+    row: dict[str, Any],
+    optional_cols: tuple[str, ...] = ("angle", "analytics"),
+    timeout: int = 15,
+) -> requests.Response:
+    """POST row to Supabase PostgREST, gracefully dropping missing optional columns on PGRST204."""
+    payload = dict(row)
+    resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
+    if resp.ok:
+        return resp
+
+    dropped: list[str] = []
+    for _ in range(len(optional_cols)):
+        if resp.status_code != 400 or "PGRST204" not in resp.text:
+            break
+        removed_any = False
+        for col in optional_cols:
+            if col in payload and f"'{col}'" in resp.text:
+                payload.pop(col, None)
+                dropped.append(col)
+                removed_any = True
+        if not removed_any:
+            break
+        resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
+        if resp.ok:
+            print(f"[supabase] Synced after skipping missing optional column(s): {', '.join(dropped)}")
+            return resp
+    return resp
+
+
 def sync_run_to_supabase(run_dir: Path | str, upload_media: bool = True) -> bool:
     """Upsert a run directory's metadata, judge decision, publish result, and media URLs to Supabase."""
     cfg = get_supabase_config()
@@ -166,10 +198,11 @@ def sync_run_to_supabase(run_dir: Path | str, upload_media: bool = True) -> bool
 
     endpoint = f"{supabase_url}/rest/v1/runs?on_conflict=run_id"
     try:
-        resp = requests.post(
+        resp = _post_with_schema_drift_retry(
             endpoint,
             headers=_headers(service_key, prefer="resolution=merge-duplicates,return=minimal"),
-            json=row,
+            row=row,
+            optional_cols=("angle", "visual_mode", "meta"),
             timeout=15,
         )
         if not resp.ok:
@@ -212,10 +245,11 @@ def sync_quota_snapshot() -> bool:
 
     endpoint = f"{supabase_url}/rest/v1/quota_snapshots?on_conflict=day_key"
     try:
-        resp = requests.post(
+        resp = _post_with_schema_drift_retry(
             endpoint,
             headers=_headers(service_key, prefer="resolution=merge-duplicates,return=minimal"),
-            json=row,
+            row=row,
+            optional_cols=("analytics", "events"),
             timeout=12,
         )
         if not resp.ok:

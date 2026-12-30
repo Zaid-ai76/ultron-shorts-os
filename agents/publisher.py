@@ -1,4 +1,4 @@
-"""Publisher Agent: uploads best_take.mp4 to YouTube Data API v3 with quota tracking."""
+"""Publisher Agent v2.0: Auto-SEO metadata, pinned comment draft & copyright safety gate."""
 
 from __future__ import annotations
 
@@ -17,6 +17,12 @@ from agents.config import (
     utc_now_iso,
 )
 from agents.telemetry import emit_event
+
+DEFAULT_SEO_TAGS = [
+    "Shorts", "HindiStories", "StoryTime", "ClipsOfStory", "HinglishStory",
+    "AnimatedStory", "2DAnimation", "IndianComedy", "ChaiCorner", "MoralTwist",
+    "FunnyStory", "PlotTwist", "YouTubeShorts", "StoryMasterZaid", "DesiHumor",
+]
 
 
 def _resolve_run_dir(run_dir: Path | str | None) -> Path:
@@ -37,47 +43,69 @@ def _verify_channel(youtube: Any, expected_channel_id: str, run_id: str) -> None
     record_quota_usage("channels.list", units=1, uploads=0, run_id=run_id)
     items = resp.get("items", [])
     if not items:
-        raise RuntimeError(
-            "Authenticated YouTube OAuth token returned no channels. "
-            "Verify YOUTUBE_REFRESH_TOKEN belongs to the channel owner."
-        )
+        raise RuntimeError("Authenticated YouTube OAuth token returned no channels.")
     actual_id = items[0].get("id")
     actual_title = items[0].get("snippet", {}).get("title", "Unknown")
     if actual_id != expected_channel_id:
         raise RuntimeError(
-            f"Channel mismatch! Refusing to upload. Expected {expected_channel_id}, "
-            f"but OAuth token belongs to {actual_id} ({actual_title})."
+            f"Channel mismatch! Expected {expected_channel_id}, got {actual_id} ({actual_title})."
         )
 
 
-def _resolve_metadata(run_dir: Path, cfg: ChannelConfig) -> dict[str, Any]:
+def _build_seo_metadata(run_dir: Path, cfg: ChannelConfig) -> dict[str, Any]:
     meta_path = run_dir / "run_meta.json"
     decision_path = run_dir / "decision.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
     decision = json.loads(decision_path.read_text(encoding="utf-8")) if decision_path.exists() else {}
 
     winner_file = decision.get("winner") or meta.get("winner")
-    winner_take = None
-    for take in meta.get("takes", []):
-        if take.get("file") == winner_file:
-            winner_take = take
-            break
+    winner_take = next((t for t in meta.get("takes", []) if t.get("file") == winner_file), None)
     if not winner_take and meta.get("takes"):
         winner_take = meta["takes"][0]
 
-    title = (winner_take or {}).get("title") or f"{meta.get('topic', cfg.channel_name)} #Shorts"
-    if "#shorts" not in title.lower():
-        title = f"{title.strip()} #Shorts"
-    title = title[:100]
+    raw_title = (winner_take or {}).get("title") or meta.get("topic") or cfg.channel_name
+    clean_title = raw_title.replace("#Shorts", "").replace("#shorts", "").strip()
+    if len(clean_title) > 61:
+        clean_title = clean_title[:60].rstrip(" ,.-!?") + "…"
+    title = f"{clean_title} #Shorts"[:70]
 
-    description = (winner_take or {}).get("description") or (
-        f"{meta.get('topic', cfg.channel_name)}\n\n#Shorts #Storytelling"
+    hook_line = (winner_take or {}).get("hook") or meta.get("topic") or "Wait for the twist at Raju Chai Corner!"
+    twist_line = (winner_take or {}).get("twist_payoff") or "Aapne kya socha tha end mein kya hoga?"
+    description = (
+        f"{hook_line}\n"
+        f"{twist_line}\n\n"
+        f"Subscribe to {cfg.channel_name} ({cfg.channel_handle}) for daily original 2D Hinglish stories!\n"
+        f"Credit: 100% original script, voiceover, and 2D cartoon animation by {cfg.channel_name}.\n\n"
+        f"#Shorts #HindiStories #StoryTime #ClipsOfStory"
     )
-    if "#shorts" not in description.lower():
-        description = f"{description.strip()}\n\n#Shorts"
 
-    tags = (winner_take or {}).get("tags") or ["shorts", "storytelling", "clips"]
-    return {"title": title, "description": description, "tags": tags, "meta": meta}
+    merged_tags: list[str] = []
+    for t in [*(winner_take or {}).get("tags", []), *DEFAULT_SEO_TAGS]:
+        clean = str(t).strip().lstrip("#")
+        if clean and clean.lower() not in {m.lower() for m in merged_tags}:
+            merged_tags.append(clean)
+        if len(merged_tags) >= 15:
+            break
+
+    pinned_comment = (
+        f"Aap hote toh Raju ya Vikram kiski side lete? 👇 Next story topic comment karo! — {cfg.channel_handle}"
+    )
+
+    # Save pinned comment & SEO metadata back into decision.json for dashboard/manual pinning
+    if decision_path.exists():
+        decision["seo_title"] = title
+        decision["seo_tags"] = merged_tags
+        decision["pinned_comment"] = pinned_comment
+        decision_path.write_text(json.dumps(decision, indent=2), encoding="utf-8")
+
+    return {
+        "title": title,
+        "description": description,
+        "tags": merged_tags,
+        "pinned_comment": pinned_comment,
+        "decision": decision,
+        "meta": meta,
+    }
 
 
 def publish_run(
@@ -85,31 +113,40 @@ def publish_run(
     publish_live: bool = False,
     cfg: ChannelConfig | None = None,
 ) -> dict[str, Any]:
-    """Upload best_take.mp4 (or promote an existing private upload to public if publish_live=True)."""
+    """Upload best_take.mp4 (or promote private -> public) with strict copyright safety blocking."""
     cfg = cfg or load_channel_config()
     target_dir = _resolve_run_dir(run_dir)
     run_id = target_dir.name
     video_path = target_dir / "best_take.mp4"
 
     if not video_path.exists() or video_path.stat().st_size == 0:
-        raise FileNotFoundError(
-            f"Missing best_take.mp4 in {target_dir}. Run judge.py first to select the winning take."
-        )
+        raise FileNotFoundError(f"Missing best_take.mp4 in {target_dir}. Run judge.py first.")
 
     env_live = os.getenv("PUBLISH_LIVE", "false").strip().lower() in {"1", "true", "yes"}
     effective_privacy = "public" if (publish_live or env_live) else cfg.default_privacy
     if effective_privacy not in {"private", "unlisted", "public"}:
         effective_privacy = "private"
 
+    resolved = _build_seo_metadata(target_dir, cfg)
+    decision = resolved["decision"]
+
+    # Strict copyright / originality safety block for live/public publishing
+    if effective_privacy == "public":
+        copyright_safe = decision.get("copyright_safe", True)
+        orig_score = float(decision.get("originality_safety_score", 100))
+        if not copyright_safe or orig_score < 60:
+            reason = decision.get("safety_notes") or f"originality_safety={orig_score}"
+            emit_event("publisher", "error", f"Blocked public publish of {run_id}: {reason}", run_id=run_id)
+            raise RuntimeError(
+                f"BLOCKED public publishing for {run_id}: failed copyright/originality check ({reason})."
+            )
+
     youtube = build_youtube_service()
     _verify_channel(youtube, cfg.channel_id, run_id)
 
     result_path = target_dir / "publish_result.json"
-    existing_result = (
-        json.loads(result_path.read_text(encoding="utf-8")) if result_path.exists() else None
-    )
+    existing_result = json.loads(result_path.read_text(encoding="utf-8")) if result_path.exists() else None
 
-    # If already uploaded as private and now approved for public, update status instead of re-uploading.
     if (
         existing_result
         and existing_result.get("video_id")
@@ -122,16 +159,14 @@ def publish_run(
             part="status",
             body={
                 "id": video_id,
-                "status": {
-                    "privacyStatus": "public",
-                    "selfDeclaredMadeForKids": False,
-                },
+                "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False},
             },
         ).execute()
         record_quota_usage("videos.update.publish_live", units=50, uploads=0, run_id=run_id)
 
         existing_result["privacy_status"] = "public"
         existing_result["published_live_at"] = utc_now_iso()
+        existing_result["pinned_comment"] = resolved["pinned_comment"]
         result_path.write_text(json.dumps(existing_result, indent=2), encoding="utf-8")
 
         meta_path = target_dir / "run_meta.json"
@@ -143,16 +178,9 @@ def publish_run(
             meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
         print(f"[publisher] Live! https://youtube.com/shorts/{video_id}")
-        emit_event(
-            "publisher",
-            "completed",
-            f"Promoted {video_id} to public",
-            run_id=run_id,
-            meta={"video_id": video_id, "privacy_status": "public"},
-        )
+        emit_event("publisher", "completed", f"Promoted {video_id} to public", run_id=run_id)
         return existing_result
 
-    resolved = _resolve_metadata(target_dir, cfg)
     from googleapiclient.http import MediaFileUpload
 
     body = {
@@ -160,7 +188,7 @@ def publish_run(
             "title": resolved["title"],
             "description": resolved["description"],
             "tags": resolved["tags"],
-            "categoryId": "24",  # Entertainment
+            "categoryId": "24",
         },
         "status": {
             "privacyStatus": effective_privacy,
@@ -170,14 +198,9 @@ def publish_run(
 
     print(
         f"[publisher] Uploading {video_path.name} ({video_path.stat().st_size / (1024*1024):.2f} MB) "
-        f"as '{effective_privacy}' to {cfg.channel_id}..."
+        f"as '{effective_privacy}' | Title: {resolved['title']}"
     )
-    media = MediaFileUpload(
-        str(video_path),
-        mimetype="video/mp4",
-        chunksize=4 * 1024 * 1024,
-        resumable=True,
-    )
+    media = MediaFileUpload(str(video_path), mimetype="video/mp4", chunksize=4 * 1024 * 1024, resumable=True)
     request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
 
     response = None
@@ -199,6 +222,8 @@ def publish_run(
         "shorts_url": f"https://youtube.com/shorts/{video_id}",
         "studio_url": f"https://studio.youtube.com/video/{video_id}/edit",
         "title": resolved["title"],
+        "tags": resolved["tags"],
+        "pinned_comment": resolved["pinned_comment"],
         "privacy_status": effective_privacy,
         "uploaded_at": utc_now_iso(),
         "published_live_at": utc_now_iso() if effective_privacy == "public" else None,
@@ -214,21 +239,16 @@ def publish_run(
         meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
     print(f"[publisher] Uploaded ({effective_privacy}): {publish_result['shorts_url']}")
-    emit_event(
-        "publisher",
-        "completed",
-        f"Uploaded {video_id} ({effective_privacy})",
-        run_id=run_id,
-        meta={"video_id": video_id, "privacy_status": effective_privacy},
-    )
+    print(f"[publisher] Suggested pinned comment: {publish_result['pinned_comment']}")
+    emit_event("publisher", "completed", f"Uploaded {video_id} ({effective_privacy})", run_id=run_id)
     return publish_result
 
 
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Upload best_take.mp4 to YouTube Shorts.")
-    parser.add_argument("--run-id", type=str, default=None, help="Run ID or path under output/.")
-    parser.add_argument("--publish-live", action="store_true", help="Publish as public instead of private.")
+    parser = argparse.ArgumentParser(description="Upload best_take.mp4 with Auto-SEO & safety check.")
+    parser.add_argument("--run-id", type=str, default=None)
+    parser.add_argument("--publish-live", action="store_true")
     args = parser.parse_args()
     publish_run(run_dir=args.run_id, publish_live=args.publish_live)

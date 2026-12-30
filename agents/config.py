@@ -22,6 +22,7 @@ QUOTA_LOG_PATH = OUTPUT_DIR / "quota_log.json"
 ANALYTICS_SNAPSHOT_PATH = OUTPUT_DIR / "analytics_snapshot.json"
 AGENT_LOGS_PATH = OUTPUT_DIR / "agent_logs.json"
 TRENDS_PATH = OUTPUT_DIR / "trends.json"
+LESSONS_LEARNED_PATH = OUTPUT_DIR / "lessons_learned.json"
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DAILY_YOUTUBE_QUOTA_LIMIT = 10_000
@@ -164,7 +165,7 @@ def gemini_generate_content(prompt: str, model: str | None = None) -> str:
 
 
 def get_supabase_config() -> tuple[str, str] | None:
-    """Return (SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY) if both are configured."""
+    """Return (SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY) stripped of whitespace & trailing slashes."""
     url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
     key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
     if url and key:
@@ -176,6 +177,11 @@ def get_visual_mode() -> str:
     """Return visual mode, defaulting to 'animated_story' (no stock-video keys required)."""
     mode = os.getenv("VISUAL_MODE", "animated_story").strip().lower()
     return mode if mode in {"animated_story", "stock"} else "animated_story"
+
+
+def is_image_gen_enabled() -> bool:
+    """Return True only when ENABLE_IMAGE_GEN=true (skips deprecated Imagen calls by default)."""
+    return os.getenv("ENABLE_IMAGE_GEN", "false").strip().lower() in {"1", "true", "yes"}
 
 
 def load_story_bible(path: Path = STORY_BIBLE_PATH) -> dict[str, Any]:

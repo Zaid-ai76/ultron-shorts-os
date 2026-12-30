@@ -1,4 +1,4 @@
-"""Creator Agent: generates 3 distinct 9:16 2D animated story Shorts takes."""
+"""Creator Agent v2.0: 95-125s 2D animated story Shorts with upgraded art, xfade & safe audio."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from agents.config import (
     get_gemini_client,
     get_gemini_model,
     get_visual_mode,
+    is_image_gen_enabled,
     load_channel_config,
     load_story_bible,
     require_ffmpeg,
@@ -35,30 +36,34 @@ from agents.config import (
 )
 from agents.telemetry import emit_event
 
+MIN_SHORT_DURATION_SEC = 90.0
+MAX_SHORT_DURATION_SEC = 180.0
+XFADE_DURATION_SEC = 0.28
+
 VOICE_PROFILES = [
-    {"voice": "hi-IN-MadhurNeural", "rate": "+10%", "accent_ass": "&H0000D7FF"},
-    {"voice": "en-IN-PrabhatNeural", "rate": "+4%", "accent_ass": "&H0038BDF8"},
-    {"voice": "hi-IN-SwaraNeural", "rate": "+6%", "accent_ass": "&H0066FF99"},
+    {"voice": "hi-IN-MadhurNeural", "rate": "+6%", "accent_ass": "&H0000D7FF"},
+    {"voice": "en-IN-PrabhatNeural", "rate": "+2%", "accent_ass": "&H0038BDF8"},
+    {"voice": "hi-IN-SwaraNeural", "rate": "+4%", "accent_ass": "&H0066FF99"},
 ]
 
 TAKE_STYLES = [
     (
         "hook_first_fast",
-        "Punchy curiosity-gap hook in Beat 1 (first 2 seconds), snappy Hinglish banter, brisk comedic pacing, sharp twist ending.",
+        "Punchy 3-second curiosity hook, brisk conflict escalation, mid-story re-hook around ~45s, sharp twist & loop ending.",
     ),
     (
         "story_arc_build",
-        "Vibrant chai-stall setup, escalating funny tension between characters, expressive reactions, warm clever payoff.",
+        "Vibrant chai-corner storytelling arc across 10-14 scenes, rich banter between Raju/Vikram/Seth, emotional payoff.",
     ),
     (
         "twist_and_payoff",
-        "Outrageous opening claim, rapid double-bluff setup, unexpected role-reversal punchline in the final beat.",
+        "Outrageous opening claim, clever double-bluff at ~45s, shocking role-reversal punchline that loops back to scene 1.",
     ),
 ]
 
 
 class SceneBeat(BaseModel):
-    scene_number: int = Field(ge=1, le=6)
+    scene_number: int = Field(ge=1, le=20)
     character_id: str = "raju"
     character_name: str = "Chaiwala Raju"
     expression: str = "confident_grin"
@@ -93,7 +98,7 @@ def _pick_story_package(
     topic: str | None,
     brief: dict[str, Any] | None = None,
 ) -> CreativePackage:
-    """Use Gemini (with bounded 3-attempt retry) to write 3 distinct Hindi/Hinglish 2D cartoon story takes."""
+    """Generate 3 distinct 95-125s Hindi/Hinglish 2D cartoon story takes (10-14 scenes each)."""
     model = get_gemini_model()
 
     chars_summary = "\n".join(
@@ -102,6 +107,10 @@ def _pick_story_package(
     )
     rules = story_bible.get("narration_rules", {})
     directives = (brief or {}).get("take_directives") or {}
+    lessons_applied = (brief or {}).get("lessons_applied") or []
+    target_scenes = int((brief or {}).get("target_scene_count") or 12)
+    target_words = int((brief or {}).get("target_word_count") or 265)
+
     style_lines = "\n".join(
         f"- Take {idx + 1} (`{style_id}`): {desc}"
         + (f" Brain direction: {directives[style_id]}" if style_id in directives else "")
@@ -116,42 +125,54 @@ def _pick_story_package(
             f"for {cfg.channel_name} ({cfg.channel_handle}) starring Raju, Vikram, and Seth."
         )
     )
+    lessons_block = (
+        "\nSELF-IMPROVEMENT LESSONS TO APPLY:\n" + "\n".join(f"- {l}" for l in lessons_applied)
+        if lessons_applied
+        else ""
+    )
 
     prompt = f"""You are the head cartoon writer for YouTube Shorts channel "{cfg.channel_name}" ({cfg.channel_handle}).
 {topic_instruction}
 
 RECURRING ORIGINAL 2D CHARACTERS (use ONLY these 3, never copyrighted TV clones):
 {chars_summary}
+{lessons_block}
+
+STRICT LENGTH & STRUCTURE (VERY IMPORTANT):
+- Target duration: **95–125 seconds** (strictly >= 90s, <= 180s).
+- Write **10 to 14 distinct scenes** (aim for {target_scenes} scenes) and **230–300 spoken words** (aim for ~{target_words} words) per take.
+- Required story arc:
+  1. Scene 1: 3-second curiosity hook.
+  2. Scenes 2–5: rising conflict and funny banter.
+  3. Scene 6–7 (~45s mark): dramatic mid-story re-hook / surprise complication.
+  4. Scenes 8–11: escalation and clever double-bluff.
+  5. Final scene: sharp twist/payoff + loop-friendly closing line (`"is_punchline": true`, `"camera_motion": "punch_zoom"`).
 
 NARRATION & CAPTION RULES:
 - Language: {rules.get('language', 'natural Hindi/Hinglish in Latin script')}
 - Tone: {rules.get('tone', 'energetic, playful, family-friendly Indian comedy')}
-- Hook: {rules.get('hook_rule', 'Punchy hook in first 2 seconds')}
-- Pacing: {rules.get('pacing_rule', 'Short crisp sentences, 20-38 seconds total')}
-- Payoff: {rules.get('payoff_rule', 'Clever twist/punchline in final 3-5 seconds')}
-- Safety: {rules.get('safety_rule', 'Original comedy only, copyright-safe')}
-- IMPORTANT: Write `narration` and every scene `voiceover` strictly in clean Latin-script Hinglish/English (no Devanagari script, no emojis, no markdown, no stage directions) so TTS and captions stay razor sharp.
+- Safety: Original comedy only. Zero copyrighted music references, zero copied movie dialogue, zero hate/politics.
+- Write `narration` and every scene `voiceover` strictly in clean Latin-script Hinglish/English (no Devanagari script, no emojis, no markdown, no stage directions).
 
 Generate {cfg.takes_per_short} DISTINCT takes using these styles:
 {style_lines}
 
-Each take MUST have 3 or 4 `scenes` (beats). The last scene must have `"is_punchline": true` and `"camera_motion": "punch_zoom"`.
-Allowed `camera_motion` values: `zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `punch_zoom`.
-The combined scene `voiceover` texts should match `narration`.
+Allowed expressions: `confident_grin`, `surprised`, `shocked_eyes`, `smug`, `smirk_wink`, `angry`, `laughing`, `thinking`, `skeptical_squint`, `dramatic_gasp`.
+Allowed `camera_motion`: `zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `punch_zoom`.
 
 Return ONLY valid JSON matching this schema:
 {{
   "topic": "Short catchy story title",
-  "angle": "Why this premise hooks Shorts viewers",
+  "angle": "Why this premise holds retention past 90s",
   "takes": [
     {{
       "take_number": 1,
       "style": "hook_first_fast",
-      "title": "Catchy Hinglish/English Shorts title under 70 chars #Shorts",
-      "description": "1-2 sentence engaging description with 3 hashtags",
-      "tags": ["shorts", "hinglish", "story", "comedy"],
-      "hook": "Exact opening line spoken in first 2 seconds",
-      "narration": "Full spoken Hinglish narration across all scenes",
+      "title": "Curiosity hook title under 65 chars #Shorts",
+      "description": "2-line story hook description with hashtags",
+      "tags": ["shorts", "hindistories", "storytime", "clipsofstory", "comedy"],
+      "hook": "Exact opening line spoken in first 3 seconds",
+      "narration": "Full spoken Hinglish narration across all 10-14 scenes (~230-300 words)",
       "twist_payoff": "1-sentence summary of the ending twist/punchline",
       "pacing_note": "Brief pacing note",
       "scenes": [
@@ -160,8 +181,8 @@ Return ONLY valid JSON matching this schema:
           "character_id": "raju",
           "character_name": "Chaiwala Raju",
           "expression": "confident_grin",
-          "voiceover": "Hinglish line for this beat",
-          "visual_prompt": "Vivid 2D flat-vector cartoon scene description at Raju Chai Corner",
+          "voiceover": "Hinglish line for this beat (18-26 words)",
+          "visual_prompt": "Vivid 2D flat-vector cartoon scene at Raju Chai Corner",
           "camera_motion": "zoom_in",
           "is_punchline": false
         }}
@@ -171,7 +192,6 @@ Return ONLY valid JSON matching this schema:
 }}"""
 
     raw_text = gemini_generate_content(prompt, model=model)
-
     try:
         pkg = CreativePackage.model_validate(json.loads(strip_json_fences(raw_text)))
     except Exception as exc:
@@ -183,13 +203,14 @@ Return ONLY valid JSON matching this schema:
         )
     pkg.takes = pkg.takes[: cfg.takes_per_short]
 
-    # Ensure every take has at least 3 valid scene beats.
     char_map = {c["id"]: c["name"] for c in story_bible.get("characters", [])}
     char_ids = list(char_map.keys()) or ["raju", "vikram", "seth"]
+    motions = ["zoom_in", "pan_right", "zoom_out", "pan_left"]
+
     for idx, take in enumerate(pkg.takes):
-        if len(take.scenes) < 3:
+        if len(take.scenes) < 6:
             words = take.narration.split()
-            parts = 3
+            parts = min(12, max(10, len(words) // 22))
             chunk_len = max(1, math.ceil(len(words) / parts))
             rebuilt: list[SceneBeat] = []
             for p_idx in range(parts):
@@ -203,21 +224,22 @@ Return ONLY valid JSON matching this schema:
                         scene_number=p_idx + 1,
                         character_id=cid,
                         character_name=char_map.get(cid, cid.title()),
-                        expression="shocked_eyes" if is_last else "confident_grin",
+                        expression="surprised" if is_last else ("thinking" if p_idx % 3 == 0 else "smug"),
                         voiceover=seg_text,
-                        visual_prompt=f"{char_map.get(cid, cid)} reacting at Raju Chai Corner tea stall",
-                        camera_motion="punch_zoom" if is_last else ("zoom_in" if p_idx % 2 == 0 else "pan_right"),
+                        visual_prompt=f"{char_map.get(cid, cid)} reacting at Raju Chai Corner",
+                        camera_motion="punch_zoom" if is_last else motions[p_idx % len(motions)],
                         is_punchline=is_last,
                     )
                 )
             take.scenes = rebuilt
         else:
-            # Ensure narration matches scenes cleanly and last scene has punch_zoom
             for s_idx, s in enumerate(take.scenes):
                 s.scene_number = s_idx + 1
                 if s.character_id not in char_map:
                     s.character_id = char_ids[s_idx % len(char_ids)]
                 s.character_name = char_map.get(s.character_id, s.character_name)
+                if not s.camera_motion or s.camera_motion not in {"zoom_in", "zoom_out", "pan_left", "pan_right", "punch_zoom"}:
+                    s.camera_motion = motions[s_idx % len(motions)]
             take.scenes[-1].is_punchline = True
             take.scenes[-1].camera_motion = "punch_zoom"
             if not take.narration.strip():
@@ -266,11 +288,11 @@ def _try_gemini_image(
     out_png: Path,
     image_state: dict[str, Any],
 ) -> str | None:
-    """Try generating a 9:16 2D cartoon frame via Gemini/Imagen. Caches results in output/_cache/."""
+    """Only runs when ENABLE_IMAGE_GEN=true (skips deprecated Imagen calls by default)."""
     if image_state.get("disabled"):
         return None
 
-    image_model = os.getenv("GEMINI_IMAGE_MODEL", "imagen-3.0-generate-002").strip()
+    image_model = os.getenv("GEMINI_IMAGE_MODEL", "gemini-2.5-flash-image").strip()
     cache_key = hashlib.sha256(f"{image_model}|9:16|{prompt}".encode("utf-8")).hexdigest()[:24]
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cached_file = CACHE_DIR / f"{cache_key}.png"
@@ -283,61 +305,126 @@ def _try_gemini_image(
         from google.genai import types
 
         client = get_gemini_client()
-
-        # Primary: Imagen generate_images API
-        try:
-            res = client.models.generate_images(
-                model=image_model,
-                prompt=prompt,
-                config=types.GenerateImagesConfig(
-                    number_of_images=1,
-                    aspect_ratio="9:16",
-                    output_mime_type="image/png",
-                ),
-            )
-            generated = getattr(res, "generated_images", None) or []
-            if generated and getattr(generated[0], "image", None):
-                img_bytes = getattr(generated[0].image, "image_bytes", None)
-                if img_bytes:
-                    cached_file.write_bytes(img_bytes)
-                    out_png.write_bytes(img_bytes)
-                    return f"gemini_image:{image_model}"
-        except Exception as img_err:
-            # Secondary: Gemini native image output model if user's key supports it
-            alt_model = "gemini-2.5-flash-image"
-            if image_model != alt_model:
-                try:
-                    res = client.models.generate_content(
-                        model=alt_model,
-                        contents=prompt,
-                        config=types.GenerateContentConfig(
-                            response_modalities=["IMAGE"],
-                            image_config=types.ImageConfig(aspect_ratio="9:16"),
-                        ),
-                    )
-                    for part in getattr(res, "candidates", [None])[0].content.parts:
-                        inline = getattr(part, "inline_data", None)
-                        if inline and getattr(inline, "data", None):
-                            data = inline.data
-                            img = Image.open(io.BytesIO(data)).convert("RGB")
-                            img.save(cached_file, format="PNG")
-                            img.save(out_png, format="PNG")
-                            return f"gemini_image:{alt_model}"
-                except Exception:
-                    pass
-            raise img_err
+        res = client.models.generate_content(
+            model=image_model,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_modalities=["IMAGE"],
+                image_config=types.ImageConfig(aspect_ratio="9:16"),
+            ),
+        )
+        for part in getattr(res, "candidates", [None])[0].content.parts:
+            inline = getattr(part, "inline_data", None)
+            if inline and getattr(inline, "data", None):
+                img = Image.open(io.BytesIO(inline.data)).convert("RGB")
+                img.save(cached_file, format="PNG")
+                img.save(out_png, format="PNG")
+                return f"gemini_image:{image_model}"
     except Exception as exc:
         if not image_state.get("warned"):
-            print(
-                f"[creator] Gemini image generation unavailable on this key ({exc}). "
-                "Using polished 2D cartoon illustrated fallback cards."
-            )
+            print(f"[creator] Image generation skipped ({exc}); using upgraded 2D Pillow scenes.")
             image_state["warned"] = True
         image_state["disabled"] = True
     return None
 
 
-def _draw_expression(
+def _draw_layered_background(
+    draw: ImageDraw.ImageDraw,
+    width: int,
+    height: int,
+    scene_num: int,
+    is_punchline: bool,
+    palette: dict[str, str],
+) -> None:
+    ink = _hex_to_rgb(palette.get("espresso_ink", "#291811"))
+    cream = _hex_to_rgb(palette.get("warm_cream", "#FFF7ED"))
+    saffron = _hex_to_rgb(palette.get("saffron_gold", "#F59E0B"))
+    amber = _hex_to_rgb(palette.get("chai_amber", "#D97706"))
+    terracotta = _hex_to_rgb(palette.get("terracotta", "#EA580C"))
+    night = _hex_to_rgb(palette.get("night_twist_indigo", "#312E81"))
+    sky_teal = _hex_to_rgb(palette.get("sky_teal", "#0EA5E9"))
+
+    # Sky / wall gradient shifts smoothly across story beats
+    if is_punchline:
+        top_c, bot_c = night, terracotta
+    elif scene_num % 3 == 2:
+        top_c, bot_c = _blend(sky_teal, cream, 0.55), _blend(saffron, cream, 0.35)
+    elif scene_num % 3 == 0:
+        top_c, bot_c = _blend(terracotta, cream, 0.62), amber
+    else:
+        top_c, bot_c = cream, _blend(saffron, cream, 0.25)
+
+    for y in range(0, height, 2):
+        c = _blend(top_c, bot_c, y / max(1, height - 1))
+        draw.rectangle([0, y, width, y + 2], fill=c)
+
+    # Soft clouds or twist stars
+    if is_punchline:
+        for i in range(18):
+            sx = (i * 197 + 43) % width
+            sy = (i * 131 + 210) % 720
+            sr = 4 + (i % 3) * 3
+            draw.ellipse([sx - sr, sy - sr, sx + sr, sy + sr], fill=(254, 240, 138))
+    else:
+        for cx_off, cy_off, r in ((190, 420, 72), (255, 405, 58), (850, 470, 68), (920, 455, 52)):
+            draw.ellipse([cx_off - r, cy_off - r // 2, cx_off + r, cy_off + r // 2], fill=_blend(cream, top_c, 0.18))
+
+    # Distant colorful Indian market silhouette buildings
+    bldg_colors = [
+        _blend(amber, cream, 0.42),
+        _blend(terracotta, cream, 0.48),
+        _blend(sky_teal, cream, 0.52),
+    ]
+    buildings = [(0, 810, 210), (195, 760, 240), (420, 840, 210), (615, 745, 250), (850, 795, 230)]
+    for i, (bx, by, bw) in enumerate(buildings):
+        col = _blend(night, bldg_colors[i % 3], 0.45) if is_punchline else bldg_colors[i % 3]
+        draw.rectangle([bx, by, bx + bw, 1240], fill=col, outline=ink, width=4)
+        for wx in range(bx + 28, bx + bw - 40, 56):
+            for wy in range(by + 42, 1140, 82):
+                win_c = (254, 240, 138) if (wx + wy + scene_num) % 3 == 0 else _blend(ink, col, 0.65)
+                draw.rounded_rectangle([wx, wy, wx + 32, wy + 46], radius=6, fill=win_c, outline=ink, width=2)
+
+    # Festive triangular bunting flags across mid background
+    flag_cols = [saffron, terracotta, sky_teal, (16, 185, 129)]
+    draw.line([(0, 515), (width, 545)], fill=ink, width=4)
+    for i, fx in enumerate(range(15, width, 92)):
+        fy = 515 + int(30 * fx / width)
+        draw.polygon([(fx, fy), (fx + 74, fy + 2), (fx + 37, fy + 58)], fill=flag_cols[(i + scene_num) % 4], outline=ink)
+
+    # Subtle starburst rays behind hero on hook, re-hook, or punchline
+    cx, head_y = width // 2, 745
+    if is_punchline or scene_num in (1, 6, 7):
+        ray_color = (99, 102, 241) if is_punchline else (254, 243, 199)
+        for i in range(12):
+            ang = math.radians(i * 30 + scene_num * 9)
+            ang2 = math.radians(i * 30 + 13 + scene_num * 9)
+            r = 1200
+            draw.polygon(
+                [
+                    (cx, head_y),
+                    (cx + int(r * math.cos(ang)), head_y + int(r * math.sin(ang))),
+                    (cx + int(r * math.cos(ang2)), head_y + int(r * math.sin(ang2))),
+                ],
+                fill=ray_color,
+            )
+
+    # Striped scalloped chai-stall awning at top
+    awning_h = 212
+    stripe_w = 120
+    for idx, x in enumerate(range(0, width + stripe_w, stripe_w)):
+        col = (terracotta if is_punchline else saffron) if idx % 2 == 0 else cream
+        draw.rectangle([x, 0, x + stripe_w, awning_h - 32], fill=col, outline=ink, width=4)
+        draw.pieslice([x, awning_h - 82, x + stripe_w, awning_h + 18], 0, 180, fill=col, outline=ink, width=4)
+
+    # Warm hanging fairy lights
+    draw.arc([-60, awning_h - 10, width + 60, awning_h + 120], 0, 180, fill=ink, width=5)
+    for bx in range(90, width, 150):
+        by = awning_h + int(55 * math.sin(math.pi * bx / width))
+        draw.ellipse([bx - 24, by - 24, bx + 24, by + 24], fill=(254, 249, 195))
+        draw.ellipse([bx - 12, by - 12, bx + 12, by + 12], fill=(250, 204, 21), outline=ink, width=3)
+
+
+def _draw_expression_and_accents(
     draw: ImageDraw.ImageDraw,
     cx: int,
     cy: int,
@@ -349,19 +436,26 @@ def _draw_expression(
     eye_y = cy - 30
     left_ex, right_ex = cx - 58, cx + 58
 
+    is_angry = "angry" in expr or "mad" in expr or "furious" in expr
+    is_shock = any(k in expr for k in ("shock", "gasp", "surpris", "stun"))
+    is_smug = any(k in expr for k in ("smug", "smirk", "wink", "clever"))
+    is_laugh = any(k in expr for k in ("laugh", "big", "happy", "grin"))
+    is_think = any(k in expr for k in ("think", "squint", "curious", "skeptic"))
+
     # Eyes
     if "wink" in expr:
         draw.arc([left_ex - 26, eye_y - 16, left_ex + 26, eye_y + 20], 180, 360, fill=ink, width=8)
         draw.ellipse([right_ex - 24, eye_y - 24, right_ex + 24, eye_y + 24], fill=(255, 255, 255), outline=ink, width=6)
         draw.ellipse([right_ex - 10, eye_y - 10, right_ex + 10, eye_y + 10], fill=ink)
-    elif "squint" in expr or "think" in expr:
-        draw.rounded_rectangle([left_ex - 24, eye_y - 10, left_ex + 24, eye_y + 14], radius=8, fill=(255, 255, 255), outline=ink, width=5)
-        draw.rounded_rectangle([right_ex - 24, eye_y - 10, right_ex + 24, eye_y + 14], radius=8, fill=(255, 255, 255), outline=ink, width=5)
-        draw.ellipse([left_ex - 7, eye_y - 5, left_ex + 7, eye_y + 9], fill=ink)
-        draw.ellipse([right_ex - 7, eye_y - 5, right_ex + 7, eye_y + 9], fill=ink)
-    elif "shock" in expr or "gasp" in expr or "surpris" in expr or "stun" in expr:
-        draw.ellipse([left_ex - 30, eye_y - 34, left_ex + 30, eye_y + 30], fill=(255, 255, 255), outline=ink, width=6)
-        draw.ellipse([right_ex - 30, eye_y - 34, right_ex + 30, eye_y + 30], fill=(255, 255, 255), outline=ink, width=6)
+    elif is_think or is_smug:
+        draw.rounded_rectangle([left_ex - 24, eye_y - 12, left_ex + 24, eye_y + 16], radius=9, fill=(255, 255, 255), outline=ink, width=5)
+        draw.rounded_rectangle([right_ex - 24, eye_y - 12, right_ex + 24, eye_y + 16], radius=9, fill=(255, 255, 255), outline=ink, width=5)
+        offset = 5 if is_smug else -5
+        draw.ellipse([left_ex - 7 + offset, eye_y - 6, left_ex + 7 + offset, eye_y + 10], fill=ink)
+        draw.ellipse([right_ex - 7 + offset, eye_y - 6, right_ex + 7 + offset, eye_y + 10], fill=ink)
+    elif is_shock:
+        draw.ellipse([left_ex - 31, eye_y - 35, left_ex + 31, eye_y + 31], fill=(255, 255, 255), outline=ink, width=6)
+        draw.ellipse([right_ex - 31, eye_y - 35, right_ex + 31, eye_y + 31], fill=(255, 255, 255), outline=ink, width=6)
         draw.ellipse([left_ex - 8, eye_y - 8, left_ex + 8, eye_y + 8], fill=ink)
         draw.ellipse([right_ex - 8, eye_y - 8, right_ex + 8, eye_y + 8], fill=ink)
     else:
@@ -373,17 +467,20 @@ def _draw_expression(
         draw.ellipse([right_ex - 14, eye_y - 16, right_ex - 4, eye_y - 6], fill=(255, 255, 255))
 
     # Eyebrows
-    if "shock" in expr or "gasp" in expr or "surpris" in expr:
-        draw.arc([left_ex - 32, eye_y - 72, left_ex + 32, eye_y - 32], 190, 350, fill=ink, width=9)
-        draw.arc([right_ex - 32, eye_y - 72, right_ex + 32, eye_y - 32], 190, 350, fill=ink, width=9)
-    elif "smirk" in expr or "clever" in expr or "curious" in expr:
+    if is_angry:
+        draw.line([left_ex - 30, eye_y - 54, left_ex + 26, eye_y - 32], fill=ink, width=10)
+        draw.line([right_ex - 26, eye_y - 32, right_ex + 30, eye_y - 54], fill=ink, width=10)
+    elif is_shock:
+        draw.arc([left_ex - 32, eye_y - 74, left_ex + 32, eye_y - 34], 190, 350, fill=ink, width=9)
+        draw.arc([right_ex - 32, eye_y - 74, right_ex + 32, eye_y - 34], 190, 350, fill=ink, width=9)
+    elif is_smug or is_think:
         draw.line([left_ex - 28, eye_y - 44, left_ex + 24, eye_y - 32], fill=ink, width=9)
-        draw.line([right_ex - 24, eye_y - 48, right_ex + 30, eye_y - 54], fill=ink, width=9)
+        draw.line([right_ex - 24, eye_y - 48, right_ex + 30, eye_y - 56], fill=ink, width=9)
     else:
         draw.arc([left_ex - 28, eye_y - 56, left_ex + 28, eye_y - 26], 190, 350, fill=ink, width=8)
         draw.arc([right_ex - 28, eye_y - 56, right_ex + 28, eye_y - 26], 190, 350, fill=ink, width=8)
 
-    # Glasses for Vikram & Seth
+    # Glasses / Tilak
     if char_id == "vikram":
         draw.ellipse([left_ex - 36, eye_y - 36, left_ex + 36, eye_y + 36], outline=(30, 41, 59), width=7)
         draw.ellipse([right_ex - 36, eye_y - 36, right_ex + 36, eye_y + 36], outline=(30, 41, 59), width=7)
@@ -392,15 +489,12 @@ def _draw_expression(
         draw.rounded_rectangle([left_ex - 34, eye_y - 22, left_ex + 34, eye_y + 28], radius=12, outline=ink, width=6)
         draw.rounded_rectangle([right_ex - 34, eye_y - 22, right_ex + 34, eye_y + 28], radius=12, outline=ink, width=6)
         draw.line([left_ex + 34, eye_y + 2, right_ex - 34, eye_y + 2], fill=ink, width=6)
-
-    # Tilak for Seth
-    if char_id == "seth":
         draw.ellipse([cx - 10, cy - 106, cx + 10, cy - 82], fill=(220, 38, 38), outline=ink, width=2)
 
     # Nose
     draw.arc([cx - 18, cy - 2, cx + 18, cy + 34], 30, 150, fill=ink, width=6)
 
-    # Mustache for Raju & Seth
+    # Mustaches
     if char_id == "raju":
         draw.polygon(
             [(cx, cy + 34), (cx - 48, cy + 56), (cx - 12, cy + 56), (cx, cy + 44), (cx + 12, cy + 56), (cx + 48, cy + 56)],
@@ -408,22 +502,41 @@ def _draw_expression(
         )
     elif char_id == "seth":
         draw.polygon(
-            [(cx, cy + 32), (cx - 66, cy + 48), (cx - 72, cy + 62), (cx - 18, cy + 58), (cx, cy + 44), (cx + 18, cy + 58), (cx + 72, cy + 62), (cx + 66, cy + 48)],
+            [(cx, cy + 32), (cx - 68, cy + 48), (cx - 74, cy + 62), (cx - 18, cy + 58), (cx, cy + 44), (cx + 18, cy + 58), (cx + 74, cy + 62), (cx + 68, cy + 48)],
             fill=ink,
         )
 
     # Mouth
     mouth_y = cy + 72
-    if "shock" in expr or "gasp" in expr or "surpris" in expr:
+    if is_shock:
         draw.ellipse([cx - 28, mouth_y - 16, cx + 28, mouth_y + 38], fill=(127, 29, 29), outline=ink, width=6)
         draw.ellipse([cx - 16, mouth_y + 12, cx + 16, mouth_y + 32], fill=(248, 113, 113))
-    elif "laugh" in expr or "big" in expr:
-        draw.chord([cx - 56, mouth_y - 26, cx + 56, mouth_y + 48], 0, 180, fill=(127, 29, 29), outline=ink, width=6)
+    elif is_angry:
+        draw.arc([cx - 38, mouth_y - 4, cx + 38, mouth_y + 38], 195, 345, fill=ink, width=9)
+    elif is_laugh and "grin" not in expr:
+        draw.chord([cx - 56, mouth_y - 24, cx + 56, mouth_y + 48], 0, 180, fill=(127, 29, 29), outline=ink, width=6)
         draw.rectangle([cx - 42, mouth_y - 10, cx + 42, mouth_y + 6], fill=(255, 255, 255))
-    elif "smirk" in expr or "wink" in expr:
+    elif is_smug:
         draw.arc([cx - 32, mouth_y - 20, cx + 44, mouth_y + 26], 10, 145, fill=ink, width=8)
     else:
         draw.arc([cx - 42, mouth_y - 26, cx + 42, mouth_y + 28], 10, 170, fill=ink, width=8)
+
+    # Dynamic reaction accents beside the character's head
+    accent_font = _load_font(84, bold=True)
+    if is_shock:
+        draw.text((cx + 215, cy - 155), "!", font=accent_font, fill=(239, 68, 68), anchor="mm", stroke_width=5, stroke_fill=ink)
+        draw.ellipse([cx - 195, cy - 115, cx - 168, cy - 72], fill=(56, 189, 248), outline=ink, width=4)
+    elif is_think:
+        draw.text((cx + 215, cy - 145), "?", font=accent_font, fill=(250, 204, 21), anchor="mm", stroke_width=5, stroke_fill=ink)
+    elif is_angry:
+        vx, vy = cx + 175, cy - 140
+        draw.arc([vx - 26, vy - 26, vx, vy], 270, 360, fill=(220, 38, 38), width=8)
+        draw.arc([vx, vy - 26, vx + 26, vy], 180, 270, fill=(220, 38, 38), width=8)
+        draw.arc([vx - 26, vy, vx, vy + 26], 0, 90, fill=(220, 38, 38), width=8)
+        draw.arc([vx, vy, vx + 26, vy + 26], 90, 180, fill=(220, 38, 38), width=8)
+    elif is_smug or is_laugh:
+        sx, sy = cx + 210, cy - 135
+        draw.polygon([(sx, sy - 34), (sx + 10, sy - 10), (sx + 34, sy), (sx + 10, sy + 10), (sx, sy + 34), (sx - 10, sy + 10), (sx - 34, sy), (sx - 10, sy - 10)], fill=(254, 240, 138), outline=ink)
 
 
 def _render_illustrated_fallback_frame(
@@ -435,13 +548,11 @@ def _render_illustrated_fallback_frame(
     height: int,
     out_png: Path,
 ) -> str:
-    """Draw a bright, polished 9:16 2D cartoon scene card at Raju Chai Corner."""
+    """Draw a rich, layered 9:16 2D cartoon scene card at Raju Chai Corner."""
     palette = story_bible.get("visual_style", {}).get("palette", {})
     ink = _hex_to_rgb(palette.get("espresso_ink", "#291811"))
     cream = _hex_to_rgb(palette.get("warm_cream", "#FFF7ED"))
-    saffron = _hex_to_rgb(palette.get("saffron_gold", "#F59E0B"))
     terracotta = _hex_to_rgb(palette.get("terracotta", "#EA580C"))
-    night_indigo = _hex_to_rgb(palette.get("night_twist_indigo", "#312E81"))
 
     char_info = next(
         (c for c in story_bible.get("characters", []) if c["id"] == beat.character_id),
@@ -457,55 +568,17 @@ def _render_illustrated_fallback_frame(
     secondary = _hex_to_rgb(char_info.get("secondary_color", "#0EA5E9"))
     skin = _hex_to_rgb(char_info.get("skin_tone", "#D99A6C"))
 
-    # Background gradient (dramatic warm-to-indigo for punchline twist beat!)
     img = Image.new("RGB", (width, height), cream)
     draw = ImageDraw.Draw(img)
-    if beat.is_punchline:
-        top_c, bot_c = night_indigo, _hex_to_rgb(palette.get("chai_amber", "#D97706"))
-    else:
-        top_c, bot_c = cream, _blend(saffron, cream, 0.25)
+    _draw_layered_background(draw, width, height, beat.scene_number, beat.is_punchline, palette)
 
-    for y in range(height):
-        c = _blend(top_c, bot_c, y / max(1, height - 1))
-        draw.line([(0, y), (width, y)], fill=c)
-
-    # Subtle starburst rays behind character on punchline or hook
-    cx, head_y = width // 2, 760
-    if beat.is_punchline or beat.scene_number == 1:
-        ray_color = (254, 240, 138) if not beat.is_punchline else (99, 102, 241)
-        for i in range(12):
-            ang = math.radians(i * 30 + (12 if beat.is_punchline else 0))
-            ang2 = math.radians(i * 30 + 14 + (12 if beat.is_punchline else 0))
-            r = 1250
-            draw.polygon(
-                [
-                    (cx, head_y),
-                    (cx + int(r * math.cos(ang)), head_y + int(r * math.sin(ang))),
-                    (cx + int(r * math.cos(ang2)), head_y + int(r * math.sin(ang2))),
-                ],
-                fill=ray_color,
-            )
-
-    # Striped chai-stall awning at top
-    awning_h = 210
-    stripe_w = 120
-    for idx, x in enumerate(range(0, width + stripe_w, stripe_w)):
-        col = saffron if idx % 2 == 0 else cream
-        if beat.is_punchline and idx % 2 == 0:
-            col = terracotta
-        draw.rectangle([x, 0, x + stripe_w, awning_h - 32], fill=col, outline=ink, width=4)
-        draw.pieslice([x, awning_h - 80, x + stripe_w, awning_h + 16], 0, 180, fill=col, outline=ink, width=4)
-
-    # Hanging fairy lights string
-    draw.arc([-60, awning_h - 10, width + 60, awning_h + 120], 0, 180, fill=ink, width=5)
-    for bx in range(90, width, 150):
-        by = awning_h + int(55 * math.sin(math.pi * bx / width))
-        draw.ellipse([bx - 22, by - 22, bx + 22, by + 22], fill=(254, 249, 195))
-        draw.ellipse([bx - 12, by - 12, bx + 12, by + 12], fill=(250, 204, 21), outline=ink, width=3)
+    # Subtle alternating horizontal framing shifts per scene for visual dynamism
+    shift_x = ((beat.scene_number % 3) - 1) * 48
+    cx = width // 2 + shift_x
+    head_y = 748
 
     # Character torso & outfit
     body_top = head_y + 135
-    # Shoulders
     draw.rounded_rectangle(
         [cx - 210, body_top, cx + 210, body_top + 420],
         radius=120,
@@ -514,30 +587,23 @@ def _render_illustrated_fallback_frame(
         width=10,
     )
     if beat.character_id == "raju":
-        # Saffron apron + shoulder towel
         draw.rounded_rectangle([cx - 135, body_top + 38, cx + 135, body_top + 410], radius=36, fill=primary, outline=ink, width=8)
         draw.rounded_rectangle([cx - 195, body_top - 4, cx - 120, body_top + 190], radius=24, fill=cream, outline=ink, width=7)
     elif beat.character_id == "vikram":
-        # Crisp collar + sling strap
         draw.polygon([(cx - 60, body_top), (cx, body_top + 78), (cx + 60, body_top)], fill=cream, outline=ink)
         draw.line([cx - 140, body_top + 10, cx + 130, body_top + 360], fill=(30, 41, 59), width=26)
     elif beat.character_id == "seth":
-        # Cream kurta center + orange vest lapels
         draw.rectangle([cx - 52, body_top + 8, cx + 52, body_top + 390], fill=secondary, outline=ink, width=6)
         for by in range(body_top + 70, body_top + 250, 56):
             draw.ellipse([cx - 8, by - 8, cx + 8, by + 8], fill=ink)
 
-    # Neck
+    # Neck, ears, head
     draw.rectangle([cx - 44, head_y + 92, cx + 44, body_top + 28], fill=skin, outline=ink, width=8)
-
-    # Ears
     draw.ellipse([cx - 178, head_y - 34, cx - 118, head_y + 42], fill=skin, outline=ink, width=8)
     draw.ellipse([cx + 118, head_y - 34, cx + 178, head_y + 42], fill=skin, outline=ink, width=8)
-
-    # Head
     draw.ellipse([cx - 148, head_y - 172, cx + 148, head_y + 136], fill=skin, outline=ink, width=10)
 
-    # Hair silhouette by character
+    # Hair silhouette
     hair_col = (31, 22, 19)
     if beat.character_id == "raju":
         draw.chord([cx - 154, head_y - 196, cx + 154, head_y + 10], 175, 365, fill=hair_col, outline=ink, width=8)
@@ -550,48 +616,56 @@ def _render_illustrated_fallback_frame(
         draw.arc([cx - 154, head_y - 148, cx - 96, head_y - 40], 110, 260, fill=hair_col, width=28)
         draw.arc([cx + 96, head_y - 148, cx + 154, head_y - 40], 280, 70, fill=hair_col, width=28)
 
-    # Expressive face
-    _draw_expression(draw, cx, head_y, beat.expression, ink, beat.character_id)
+    _draw_expression_and_accents(draw, cx, head_y, beat.expression, ink, beat.character_id)
 
-    # Wooden chai stall counter across lower third (behind safe-zone captions)
+    # Wooden chai stall counter & props
     counter_y = 1230
     draw.rectangle([0, counter_y, width, height], fill=(146, 64, 14), outline=ink, width=10)
-    draw.rectangle([0, counter_y, width, counter_y + 44], fill=(180, 83, 9), outline=ink, width=8)
-    # Dark scrim in caption safe zone so white ASS captions always pop
-    scrim = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    sdraw = ImageDraw.Draw(scrim)
-    sdraw.rounded_rectangle([44, 1340, width - 44, 1690], radius=36, fill=(15, 10, 8, 175))
-    img = Image.alpha_composite(img.convert("RGBA"), scrim).convert("RGB")
-    draw = ImageDraw.Draw(img)
+    draw.rectangle([0, counter_y, width, counter_y + 46], fill=(180, 83, 9), outline=ink, width=8)
+
+    # Brass kettle on counter left
+    kx, ky = 170, counter_y - 80
+    draw.ellipse([kx - 68, ky - 34, kx + 68, ky + 82], fill=(217, 119, 6), outline=ink, width=7)
+    draw.arc([kx - 82, ky - 62, kx + 82, ky + 34], 180, 360, fill=ink, width=10)
+    draw.polygon([(kx + 58, ky + 10), (kx + 114, ky - 24), (kx + 108, ky + 6), (kx + 64, ky + 44)], fill=(217, 119, 6), outline=ink)
+    # Steaming wisps rising from kettle spout
+    for off in (0, 24):
+        draw.arc([kx + 98 + off, ky - 110 - off, kx + 132 + off, ky - 32 - off], 90, 270, fill=cream, width=6)
 
     # Steaming glass chai tumbler on counter right
-    gx, gy = width - 190, counter_y - 98
+    gx, gy = width - 175, counter_y - 102
     draw.polygon([(gx - 42, gy), (gx + 42, gy), (gx + 32, gy + 102), (gx - 32, gy + 102)], fill=(254, 243, 199), outline=ink)
     draw.polygon([(gx - 36, gy + 24), (gx + 36, gy + 24), (gx + 28, gy + 96), (gx - 28, gy + 96)], fill=(180, 83, 9))
     for sx in (-16, 0, 16):
         draw.arc([gx + sx - 12, gy - 72, gx + sx + 12, gy - 12], 90, 270, fill=cream, width=6)
 
-    # Scene + Character top badges
-    badge_font = _load_font(34, bold=True)
-    title_font = _load_font(38, bold=True)
+    # Clean dark scrim in safe-zone for crisp .ass captions
+    scrim = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    sdraw = ImageDraw.Draw(scrim)
+    sdraw.rounded_rectangle([44, 1338, width - 44, 1694], radius=36, fill=(15, 10, 8, 182))
+    img = Image.alpha_composite(img.convert("RGBA"), scrim).convert("RGB")
+    draw = ImageDraw.Draw(img)
+
+    # Top scene pill & expression badge
+    badge_font = _load_font(33, bold=True)
     pill_text = f"SCENE {beat.scene_number}/{total_scenes}  •  {beat.character_name.upper()}"
-    draw.rounded_rectangle([54, 260, width - 54, 342], radius=41, fill=ink)
-    draw.text((width // 2, 301), pill_text, font=badge_font, fill=cream, anchor="mm")
+    draw.rounded_rectangle([54, 258, width - 54, 340], radius=41, fill=ink)
+    draw.text((width // 2, 299), pill_text, font=badge_font, fill=cream, anchor="mm")
 
     if beat.is_punchline:
-        draw.rounded_rectangle([width // 2 - 190, 366, width // 2 + 190, 428], radius=31, fill=terracotta, outline=ink, width=5)
-        draw.text((width // 2, 397), "TWIST PUNCHLINE!", font=badge_font, fill=cream, anchor="mm")
+        draw.rounded_rectangle([width // 2 - 205, 364, width // 2 + 205, 428], radius=32, fill=terracotta, outline=ink, width=5)
+        draw.text((width // 2, 396), "TWIST PUNCHLINE!", font=badge_font, fill=cream, anchor="mm")
     else:
         expr_label = beat.expression.replace("_", " ").upper()
-        draw.rounded_rectangle([width // 2 - 195, 366, width // 2 + 195, 424], radius=29, fill=cream, outline=ink, width=5)
-        draw.text((width // 2, 395), expr_label, font=_load_font(28, bold=True), fill=ink, anchor="mm")
+        draw.rounded_rectangle([width // 2 - 195, 364, width // 2 + 195, 422], radius=29, fill=cream, outline=ink, width=5)
+        draw.text((width // 2, 393), expr_label, font=_load_font(27, bold=True), fill=ink, anchor="mm")
 
-    # Compact story footer tag below caption safe zone
-    short_topic = textwrap.shorten(topic, width=34, placeholder="...")
-    draw.text((width // 2, 1790), f"RAJU CHAI CORNER  •  {short_topic}", font=title_font, fill=(254, 243, 199), anchor="mm")
+    # Footer bar below caption safe zone
+    short_topic = textwrap.shorten(topic, width=32, placeholder="...")
+    draw.text((width // 2, 1790), f"RAJU CHAI CORNER  •  {short_topic}", font=_load_font(36, bold=True), fill=(254, 243, 199), anchor="mm")
 
     img.save(out_png, format="PNG")
-    return "fallback:illustrated_card"
+    return "fallback:illustrated_card_v2"
 
 
 def _generate_scene_frame(
@@ -604,25 +678,19 @@ def _generate_scene_frame(
     out_png: Path,
     image_state: dict[str, Any],
 ) -> str:
-    """Generate a 9:16 2D cartoon frame via Gemini image generation (cached) or illustrated fallback."""
-    style = story_bible.get("visual_style", {})
-    char_info = next(
-        (c for c in story_bible.get("characters", []) if c["id"] == beat.character_id),
-        {},
-    )
-    prompt = (
-        f"Vertical 9:16 illustration, {style.get('medium', 'clean 2D Indian flat-vector cartoon')}. "
-        f"{style.get('linework', 'bold smooth outlines')}. {style.get('lighting', 'bright warm daylight')}. "
-        f"Setting: {style.get('setting', 'colorful Indian street tea stall')}. "
-        f"Character: {char_info.get('signature_look', beat.character_name)}. "
-        f"Expression: {beat.expression.replace('_', ' ')}. "
-        f"Action: {beat.visual_prompt}. "
-        f"Leave lower-middle area uncluttered for captions. ZERO text, ZERO watermarks, ZERO logos."
-    )
-
-    source = _try_gemini_image(prompt, out_png, image_state)
-    if source:
-        return source
+    """Use upgraded Pillow 2D scenes by default; only call Gemini image gen if ENABLE_IMAGE_GEN=true."""
+    if not image_state.get("disabled"):
+        style = story_bible.get("visual_style", {})
+        char_info = next((c for c in story_bible.get("characters", []) if c["id"] == beat.character_id), {})
+        prompt = (
+            f"Vertical 9:16 illustration, {style.get('medium', 'clean 2D Indian flat-vector cartoon')}. "
+            f"Character: {char_info.get('signature_look', beat.character_name)}. "
+            f"Expression: {beat.expression.replace('_', ' ')}. Action: {beat.visual_prompt}. "
+            f"ZERO text, ZERO watermarks."
+        )
+        source = _try_gemini_image(prompt, out_png, image_state)
+        if source:
+            return source
 
     return _render_illustrated_fallback_frame(beat, total_scenes, topic, story_bible, width, height, out_png)
 
@@ -635,7 +703,7 @@ async def _edge_tts_save(text: str, voice: str, rate: str, out_path: Path) -> No
 
 
 def _synthesize_voiceover(text: str, voice: str, rate: str, out_mp3: Path, ffmpeg_path: str) -> str:
-    """Generate voiceover audio using edge-tts (3 retries w/ backoff), with pyttsx3 offline fallback."""
+    """Original copyright-safe TTS via edge-tts (3 retries w/ backoff) with pyttsx3 fallback."""
     def _run_edge_tts() -> str:
         asyncio.run(_edge_tts_save(text, voice, rate, out_mp3))
         if not out_mp3.exists() or out_mp3.stat().st_size <= 1_000:
@@ -664,31 +732,18 @@ def _synthesize_voiceover(text: str, voice: str, rate: str, out_mp3: Path, ffmpe
             wav_path.unlink(missing_ok=True)
             return "pyttsx3:system"
     except Exception as tts_err:
-        raise RuntimeError(
-            f"Voiceover TTS failed for both edge-tts and pyttsx3: {tts_err}. "
-            "Check internet connectivity for edge-tts or install a local TTS voice."
-        ) from tts_err
+        raise RuntimeError(f"Voiceover TTS failed for both edge-tts and pyttsx3: {tts_err}") from tts_err
 
     raise RuntimeError("Voiceover TTS produced an empty audio file.")
 
 
 def probe_media_duration(media_path: Path) -> float:
-    """Return media duration in seconds using ffprobe."""
     ffprobe = require_ffprobe()
     if not ffprobe:
         return 0.0
     try:
         result = subprocess.run(
-            [
-                ffprobe,
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-                str(media_path),
-            ],
+            [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(media_path)],
             capture_output=True,
             text=True,
             check=True,
@@ -716,13 +771,11 @@ def _build_ass_captions(
     max_words_per_chunk: int = 5,
     max_chars_per_line: int = 22,
 ) -> list[dict[str, Any]]:
-    """Build styled safe-zone ASS subtitles synced proportionally across audio duration."""
     words = narration.split()
     chunks: list[str] = []
     for i in range(0, len(words), max_words_per_chunk):
         chunk = " ".join(words[i : i + max_words_per_chunk])
-        wrapped = "\\N".join(textwrap.wrap(chunk, width=max_chars_per_line))
-        chunks.append(wrapped)
+        chunks.append("\\N".join(textwrap.wrap(chunk, width=max_chars_per_line)))
     if not chunks:
         chunks = [""]
 
@@ -752,9 +805,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         end = duration_sec if idx == len(chunks) - 1 else min(duration_sec, cursor + seg_dur)
         cursor = end
         cues.append({"start": round(start, 2), "end": round(end, 2), "text": text.replace("\\N", " ")})
-        lines.append(
-            f"Dialogue: 0,{_format_ass_time(start)},{_format_ass_time(end)},Default,,0,0,0,,{text}"
-        )
+        lines.append(f"Dialogue: 0,{_format_ass_time(start)},{_format_ass_time(end)},Default,,0,0,0,,{text}")
 
     out_ass.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return cues
@@ -771,17 +822,15 @@ def _render_animated_scene_clip(
     height: int,
     fps: int = 30,
 ) -> None:
-    """Animate a static 9:16 cartoon frame with smooth Ken Burns zoom/pan or punchline zoom."""
     frames = max(15, int(round(duration_sec * fps)))
     motion = camera_motion.lower()
 
     if motion == "punch_zoom":
-        # Quick punchy zoom-in during first ~0.35s, then subtle breathing hold
-        z_expr = "if(lte(on,10),1.0+0.018*on,1.18+0.0005*(on-10))"
+        z_expr = "if(lte(on,10),1.0+0.020*on,1.20+0.0004*(on-10))"
         x_expr = "iw/2-(iw/zoom/2)"
         y_expr = "ih/2-(ih/zoom/2)"
     elif motion == "zoom_out":
-        z_expr = f"if(eq(on,1),1.14,max(1.0,zoom-0.14/{frames}))"
+        z_expr = f"if(eq(on,1),1.15,max(1.0,zoom-0.15/{frames}))"
         x_expr = "iw/2-(iw/zoom/2)"
         y_expr = "ih/2-(ih/zoom/2)"
     elif motion == "pan_left":
@@ -792,7 +841,7 @@ def _render_animated_scene_clip(
         z_expr = "1.12"
         x_expr = f"(iw-iw/zoom)*(on/{frames})"
         y_expr = "ih/2-(ih/zoom/2)"
-    else:  # zoom_in default
+    else:
         z_expr = f"min(1.14,1.0+0.14*on/{frames})"
         x_expr = "iw/2-(iw/zoom/2)"
         y_expr = "ih/2-(ih/zoom/2)"
@@ -804,94 +853,73 @@ def _render_animated_scene_clip(
         f"setsar=1,format=yuv420p"
     )
     cmd = [
-        ffmpeg_path,
-        "-y",
-        "-i",
-        frame_png.name,
-        "-vf",
-        vf,
-        "-t",
-        f"{duration_sec:.2f}",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "18",
-        "-pix_fmt",
-        "yuv420p",
-        "-an",
-        out_mp4.name,
+        ffmpeg_path, "-y", "-i", frame_png.name,
+        "-vf", vf, "-t", f"{duration_sec:.2f}",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+        "-pix_fmt", "yuv420p", "-an", out_mp4.name,
     ]
     proc = subprocess.run(cmd, cwd=str(run_dir), capture_output=True, text=True)
     if proc.returncode != 0:
-        raise RuntimeError(
-            f"FFmpeg Ken Burns render failed for {frame_png.name} (exit {proc.returncode}):\n"
-            f"{proc.stderr[-1000:]}"
-        )
+        raise RuntimeError(f"FFmpeg Ken Burns failed for {frame_png.name}:\n{proc.stderr[-1000:]}")
 
 
-def _concat_and_mux_final_take(
+def _concat_with_xfade_and_mux(
     ffmpeg_path: str,
     run_dir: Path,
-    scene_clips: list[Path],
+    scene_clips: list[tuple[Path, float]],
     audio_path: Path,
     ass_path: Path,
     output_mp4: Path,
     total_duration: float,
     take_number: int,
 ) -> None:
-    """Concat animated scene clips, add TTS audio + burned-in ASS captions, encode H.264 crf 18 / AAC 192k."""
-    list_file = run_dir / f"_concat_{take_number}.txt"
-    list_file.write_text(
-        "\n".join(f"file '{clip.name}'" for clip in scene_clips) + "\n",
-        encoding="utf-8",
+    """Join scenes with smooth xfade crossfades, add copyright-safe subtle ambient bed + voiceover + .ass captions."""
+    inputs: list[str] = []
+    for clip, _ in scene_clips:
+        inputs.extend(["-i", clip.name])
+    audio_idx = len(scene_clips)
+    inputs.extend(["-i", audio_path.name])
+
+    # Build xfade chain for video
+    if len(scene_clips) == 1:
+        v_chain = f"[0:v]ass={ass_path.name}[vout]"
+    else:
+        parts: list[str] = []
+        offset = max(0.2, scene_clips[0][1] - XFADE_DURATION_SEC)
+        prev = "[0:v]"
+        for i in range(1, len(scene_clips)):
+            out_lbl = f"[vx{i}]" if i < len(scene_clips) - 1 else "[vxfade]"
+            transition = "fade" if i % 2 == 1 else "smoothleft"
+            parts.append(f"{prev}[{i}:v]xfade=transition={transition}:duration={XFADE_DURATION_SEC:.2f}:offset={offset:.2f}{out_lbl}")
+            prev = out_lbl
+            offset += max(0.2, scene_clips[i][1] - XFADE_DURATION_SEC)
+        parts.append(f"[vxfade]ass={ass_path.name}[vout]")
+        v_chain = ";".join(parts)
+
+    # Pad voiceover cleanly to total_duration + blend ultra-subtle synthesized pink ambient bed (-36dB, 100% copyright-free)
+    a_chain = (
+        f"anoisesrc=c=pink:r=44100:d={total_duration:.2f}:a=0.008,lowpass=f=420[amb];"
+        f"[{audio_idx}:a]apad=pad_dur={max(0.0, total_duration):.2f},atrim=0:{total_duration:.2f},volume=1.0[vo];"
+        f"[vo][amb]amix=inputs=2:duration=first:dropout_transition=2[aout]"
     )
 
+    filter_complex = f"{v_chain};{a_chain}"
     cmd = [
-        ffmpeg_path,
-        "-y",
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-        list_file.name,
-        "-i",
-        audio_path.name,
-        "-t",
-        f"{total_duration:.2f}",
-        "-vf",
-        f"ass={ass_path.name}",
-        "-map",
-        "0:v:0",
-        "-map",
-        "1:a:0",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "18",
-        "-pix_fmt",
-        "yuv420p",
-        "-r",
-        "30",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-movflags",
-        "+faststart",
+        ffmpeg_path, "-y",
+        *inputs,
+        "-filter_complex", filter_complex,
+        "-map", "[vout]",
+        "-map", "[aout]",
+        "-t", f"{total_duration:.2f}",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+        "-pix_fmt", "yuv420p", "-r", "30",
+        "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart",
         output_mp4.name,
     ]
     proc = subprocess.run(cmd, cwd=str(run_dir), capture_output=True, text=True)
-    list_file.unlink(missing_ok=True)
     if proc.returncode != 0:
-        raise RuntimeError(
-            f"FFmpeg final mux failed for take_{take_number}.mp4 (exit {proc.returncode}):\n"
-            f"{proc.stderr[-1200:]}"
-        )
+        raise RuntimeError(f"FFmpeg xfade mux failed for take_{take_number}.mp4:\n{proc.stderr[-1200:]}")
 
 
 def create_shorts_run(
@@ -900,32 +928,27 @@ def create_shorts_run(
     cfg: ChannelConfig | None = None,
     brief: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Generate 3 distinct 9:16 2D animated story takes in output/<run_id>/ and write run_meta.json."""
+    """Generate 3 distinct 95-125s 2D animated story takes in output/<run_id>/."""
     cfg = cfg or load_channel_config()
     ffmpeg_path = require_ffmpeg()
     width, height = cfg.parse_resolution()
     visual_mode = get_visual_mode()
     story_bible = load_story_bible()
     caption_rules = story_bible.get("caption_rules", {})
+    max_dur = min(MAX_SHORT_DURATION_SEC, float(max(95, cfg.max_duration_sec)))
 
     actual_run_id = run_id or generate_run_id()
-    emit_event(
-        "creator",
-        "started",
-        f"Starting {visual_mode} run for {cfg.channel_handle}",
-        run_id=actual_run_id,
-    )
-    print(
-        f"[creator] Starting run {actual_run_id} for {cfg.channel_name} ({cfg.channel_handle}) "
-        f"[VISUAL_MODE={visual_mode}]..."
-    )
+    emit_event("creator", "started", f"Starting v2.0 {visual_mode} run (95-125s target) for {cfg.channel_handle}", run_id=actual_run_id)
+    print(f"[creator] Starting run {actual_run_id} [VISUAL_MODE={visual_mode}, ENABLE_IMAGE_GEN={is_image_gen_enabled()}]...")
+
     pkg = _pick_story_package(cfg, story_bible, topic, brief=brief)
     print(f"[creator] Story topic: {pkg.topic}")
 
     run_dir = OUTPUT_DIR / actual_run_id
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    image_state: dict[str, Any] = {"disabled": visual_mode != "animated_story", "warned": False}
+    # Skip deprecated Imagen calls unless ENABLE_IMAGE_GEN=true
+    image_state: dict[str, Any] = {"disabled": not is_image_gen_enabled(), "warned": False}
     takes_meta: list[dict[str, Any]] = []
 
     for idx, take in enumerate(pkg.takes):
@@ -935,9 +958,7 @@ def create_shorts_run(
         ass_path = run_dir / f"_captions_{take_num}.ass"
         out_mp4 = run_dir / f"take_{take_num}.mp4"
 
-        print(
-            f"[creator] Rendering animated take_{take_num}.mp4 ({take.style}, {len(take.scenes)} scenes)..."
-        )
+        print(f"[creator] Rendering v2.0 take_{take_num}.mp4 ({take.style}, {len(take.scenes)} scenes)...")
         tts_source = _synthesize_voiceover(
             text=take.narration,
             voice=profile["voice"],
@@ -946,68 +967,60 @@ def create_shorts_run(
             ffmpeg_path=ffmpeg_path,
         )
 
-        duration = probe_media_duration(mp3_path)
-        if duration <= 0.5:
-            duration = max(10.0, len(take.narration.split()) / 2.6)
-        duration = min(float(cfg.max_duration_sec), duration + 0.45)
+        audio_dur = probe_media_duration(mp3_path)
+        if audio_dur <= 1.0:
+            audio_dur = max(MIN_SHORT_DURATION_SEC, len(take.narration.split()) / 2.4)
 
-        # Allocate scene durations proportionally by each scene's spoken word count
+        # Minimum duration guard: always keep final MP4 >= 90s and <= 180s
+        if audio_dur < MIN_SHORT_DURATION_SEC:
+            print(f"[creator] Duration guard: audio is {audio_dur:.1f}s (< 90s); padding natural beat pacing to 92.0s.")
+            duration = 92.0
+        else:
+            duration = min(max_dur, audio_dur + 0.6)
+
         total_words = sum(max(1, len(s.voiceover.split())) for s in take.scenes)
-        scene_clips: list[Path] = []
+        xfade_overlap_total = XFADE_DURATION_SEC * max(0, len(take.scenes) - 1)
+        target_raw_sum = duration + xfade_overlap_total
+
+        scene_clips: list[tuple[Path, float]] = []
         frame_sources: list[str] = []
         temp_files: list[Path] = [mp3_path, ass_path]
 
         for s_idx, beat in enumerate(take.scenes):
             beat_weight = max(1, len(beat.voiceover.split())) / total_words
-            beat_dur = max(2.2, duration * beat_weight)
+            beat_dur = max(2.5, target_raw_sum * beat_weight)
             frame_png = run_dir / f"_frame_{take_num}_{s_idx + 1}.png"
             scene_mp4 = run_dir / f"_scene_{take_num}_{s_idx + 1}.mp4"
             temp_files.extend([frame_png, scene_mp4])
 
             src = _generate_scene_frame(
-                beat=beat,
-                total_scenes=len(take.scenes),
-                topic=pkg.topic,
-                story_bible=story_bible,
-                width=width,
-                height=height,
-                out_png=frame_png,
-                image_state=image_state,
+                beat=beat, total_scenes=len(take.scenes), topic=pkg.topic,
+                story_bible=story_bible, width=width, height=height,
+                out_png=frame_png, image_state=image_state,
             )
             frame_sources.append(src)
 
             _render_animated_scene_clip(
-                ffmpeg_path=ffmpeg_path,
-                run_dir=run_dir,
-                frame_png=frame_png,
-                out_mp4=scene_mp4,
-                duration_sec=beat_dur,
-                camera_motion=beat.camera_motion,
-                width=width,
-                height=height,
+                ffmpeg_path=ffmpeg_path, run_dir=run_dir, frame_png=frame_png,
+                out_mp4=scene_mp4, duration_sec=beat_dur, camera_motion=beat.camera_motion,
+                width=width, height=height,
             )
-            scene_clips.append(scene_mp4)
+            scene_clips.append((scene_mp4, beat_dur))
 
         cues = _build_ass_captions(
             narration=take.narration,
-            duration_sec=duration,
-            width=width,
-            height=height,
+            duration_sec=min(duration, max(audio_dur, duration * 0.96)),
+            width=width, height=height,
             accent_ass=profile["accent_ass"],
             out_ass=ass_path,
             max_words_per_chunk=int(caption_rules.get("max_words_per_chunk", 5)),
             max_chars_per_line=int(caption_rules.get("max_chars_per_line", 22)),
         )
 
-        _concat_and_mux_final_take(
-            ffmpeg_path=ffmpeg_path,
-            run_dir=run_dir,
-            scene_clips=scene_clips,
-            audio_path=mp3_path,
-            ass_path=ass_path,
-            output_mp4=out_mp4,
-            total_duration=duration,
-            take_number=take_num,
+        _concat_with_xfade_and_mux(
+            ffmpeg_path=ffmpeg_path, run_dir=run_dir, scene_clips=scene_clips,
+            audio_path=mp3_path, ass_path=ass_path, output_mp4=out_mp4,
+            total_duration=duration, take_number=take_num,
         )
 
         for tf in temp_files:
@@ -1027,10 +1040,12 @@ def create_shorts_run(
                 "pacing_note": take.pacing_note,
                 "scenes": [s.model_dump() for s in take.scenes],
                 "scene_count": len(take.scenes),
+                "audio_duration_sec": round(audio_dur, 2),
                 "duration_sec": round(duration, 2),
                 "word_count": len(take.narration.split()),
                 "caption_cues": len(cues),
                 "tts_source": tts_source,
+                "audio_safety": "copyright_safe_tts_and_synthesized_ambience",
                 "media_source": ", ".join(sorted(set(frame_sources))),
                 "visual_mode": visual_mode,
                 "file_size_bytes": out_mp4.stat().st_size,
@@ -1047,19 +1062,14 @@ def create_shorts_run(
         "story_bible_version": story_bible.get("bible_version", "1.0"),
         "topic": pkg.topic,
         "angle": pkg.angle,
+        "trend_angle": (brief or {}).get("trend_angle", "new_trend_format"),
         "created_at": utc_now_iso(),
         "model": get_gemini_model(),
         "status": "generated",
         "takes": takes_meta,
     }
     (run_dir / "run_meta.json").write_text(json.dumps(run_meta, indent=2), encoding="utf-8")
-    emit_event(
-        "creator",
-        "completed",
-        f"Generated {len(takes_meta)} takes for topic '{pkg.topic}'",
-        run_id=actual_run_id,
-        meta={"topic": pkg.topic, "visual_mode": visual_mode, "takes": len(takes_meta)},
-    )
+    emit_event("creator", "completed", f"Generated {len(takes_meta)} v2.0 animated takes for '{pkg.topic}'", run_id=actual_run_id)
     print(f"[creator] Done! Generated {len(takes_meta)} animated takes in {run_dir}")
     return run_meta
 
@@ -1067,8 +1077,8 @@ def create_shorts_run(
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Generate 3 2D animated YouTube Shorts takes.")
-    parser.add_argument("--topic", type=str, default=None, help="Optional story premise/topic.")
-    parser.add_argument("--run-id", type=str, default=None, help="Optional explicit run ID.")
+    parser = argparse.ArgumentParser(description="Generate 3 95-125s 2D animated YouTube Shorts takes.")
+    parser.add_argument("--topic", type=str, default=None)
+    parser.add_argument("--run-id", type=str, default=None)
     args = parser.parse_args()
     create_shorts_run(topic=args.topic, run_id=args.run_id)
