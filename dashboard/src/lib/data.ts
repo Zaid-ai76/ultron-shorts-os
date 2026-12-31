@@ -1,6 +1,10 @@
 import fs from "fs";
 import path from "path";
+import { isAuthEnforced } from "@/lib/auth";
+import { DEFAULT_CHANNEL_CONFIG, type ChannelConfig } from "@/lib/channel";
 import { getSupabaseServerClient } from "@/lib/supabase";
+
+export type { ChannelConfig };
 
 export const REPO_ROOT = path.resolve(process.cwd(), "..");
 export const OUTPUT_DIR = path.join(REPO_ROOT, "output");
@@ -21,22 +25,6 @@ export interface ActiveArc {
   open_loops?: string[];
   recap_summary?: string;
   status?: string;
-}
-
-export interface ChannelConfig {
-  mode: string;
-  channel_name: string;
-  channel_handle: string;
-  channel_id: string;
-  niche: string;
-  takes_per_short: number;
-  auto_publish: boolean;
-  default_privacy: string;
-  aspect_ratio: string;
-  max_duration_sec: number;
-  allow_trading: boolean;
-  allow_calls: boolean;
-  allow_calendar: boolean;
 }
 
 export interface TakeMeta {
@@ -230,12 +218,16 @@ export function isValidVideoName(filename: string): boolean {
   return ALLOWED_VIDEOS.has(filename);
 }
 
+export function getMissingGitHubDispatchVars(): string[] {
+  const missing: string[] = [];
+  if (!process.env.GITHUB_TOKEN?.trim()) missing.push("GITHUB_TOKEN");
+  if (!process.env.GITHUB_OWNER?.trim()) missing.push("GITHUB_OWNER");
+  if (!process.env.GITHUB_REPO?.trim()) missing.push("GITHUB_REPO");
+  return missing;
+}
+
 export function isGitHubDispatchConfigured(): boolean {
-  return Boolean(
-    process.env.GITHUB_TOKEN?.trim() &&
-      process.env.GITHUB_OWNER?.trim() &&
-      process.env.GITHUB_REPO?.trim()
-  );
+  return getMissingGitHubDispatchVars().length === 0;
 }
 
 export async function dispatchGitHubWorkflow(inputs: {
@@ -293,23 +285,7 @@ export async function dispatchGitHubWorkflow(inputs: {
 }
 
 export function getChannelConfig(): ChannelConfig {
-  return (
-    readJson<ChannelConfig>(CONFIG_PATH) ?? {
-      mode: "youtube_shorts_only",
-      channel_name: "CLIPS OF STORY",
-      channel_handle: "@STORYMASTERZAID",
-      channel_id: "UCn2_fCacaM4v8gK5wHChBQQ",
-      niche: "storytelling_and_clips",
-      takes_per_short: 3,
-      auto_publish: false,
-      default_privacy: "private",
-      aspect_ratio: "1080x1920",
-      max_duration_sec: 60,
-      allow_trading: false,
-      allow_calls: false,
-      allow_calendar: false,
-    }
-  );
+  return readJson<ChannelConfig>(CONFIG_PATH) ?? { ...DEFAULT_CHANNEL_CONFIG };
 }
 
 export function getQuotaSummaryLocal(): QuotaLog {
@@ -436,19 +412,32 @@ export async function getOverviewData() {
       agentLogs: getAgentLogsLocal(),
       analytics: getAnalyticsSnapshotLocal(),
       dispatchMode: isGitHubDispatchConfigured() ? "github_actions" : "local_python",
-      authRequired: Boolean(process.env.DASHBOARD_API_TOKEN?.trim()),
+      authRequired: isAuthEnforced(),
     };
   }
 
   try {
-    const [runsRes, trendsRes, logsRes, quotaRes] = await Promise.all([
+    const [runsRes, trendsRes, logsRes, quotaRes, arcStateRes] = await Promise.all([
       sb.from("runs").select("*").order("created_at", { ascending: false }).limit(25),
       sb.from("trends").select("*").order("score", { ascending: false }).limit(15),
       sb.from("agent_logs").select("*").order("created_at", { ascending: false }).limit(40),
       sb.from("quota_snapshots").select("*").eq("day_key", todayKey).maybeSingle(),
+      sb.from("studio_state").select("value").eq("key", "story_arcs").maybeSingle(),
     ]);
 
-    const runs: RunSummary[] = (runsRes.data ?? []).map((row) => {
+    const queryErrors: string[] = [];
+    if (runsRes.error) queryErrors.push(`runs: ${runsRes.error.message}`);
+    if (trendsRes.error) queryErrors.push(`trends: ${trendsRes.error.message}`);
+    if (logsRes.error) queryErrors.push(`agent_logs: ${logsRes.error.message}`);
+    if (quotaRes.error) queryErrors.push(`quota_snapshots: ${quotaRes.error.message}`);
+    if (arcStateRes.error && !arcStateRes.error.message.toLowerCase().includes("studio_state")) {
+      queryErrors.push(`studio_state: ${arcStateRes.error.message}`);
+    }
+    if (queryErrors.length > 0) {
+      console.error("[supabase] Overview query error(s):", queryErrors.join(" | "));
+    }
+
+    const runs: RunSummary[] = (runsRes.error ? [] : runsRes.data ?? []).map((row) => {
       const videoUrls = (row.video_urls as Record<string, string>) ?? {};
       return {
         run_id: row.run_id,
@@ -476,7 +465,7 @@ export async function getOverviewData() {
       };
     });
 
-    const trends: TrendItem[] = (trendsRes.data ?? []).map((t) => ({
+    const trends: TrendItem[] = (trendsRes.error ? [] : trendsRes.data ?? []).map((t) => ({
       trend_key: t.trend_key,
       title: t.title,
       source: t.source,
@@ -485,7 +474,7 @@ export async function getOverviewData() {
       captured_at: t.captured_at,
     }));
 
-    const agentLogs: AgentLogEntry[] = (logsRes.data ?? []).map((l) => ({
+    const agentLogs: AgentLogEntry[] = (logsRes.error ? [] : logsRes.data ?? []).map((l) => ({
       id: l.id,
       timestamp: l.created_at,
       agent: l.agent,
@@ -494,7 +483,7 @@ export async function getOverviewData() {
       run_id: l.run_id,
     }));
 
-    const qRow = quotaRes.data;
+    const qRow = quotaRes.error ? null : quotaRes.data;
     const quota: QuotaLog = qRow
       ? {
           daily_limit: Number(qRow.daily_limit ?? 10000),
@@ -505,20 +494,31 @@ export async function getOverviewData() {
         }
       : getQuotaSummaryLocal();
 
+    const cloudArc =
+      !arcStateRes.error &&
+      arcStateRes.data?.value &&
+      typeof arcStateRes.data.value === "object"
+        ? ((arcStateRes.data.value as { active_arc?: ActiveArc | null }).active_arc ?? null)
+        : null;
+
+    const allCoreFailed = Boolean(runsRes.error && trendsRes.error && logsRes.error && quotaRes.error);
     const resolvedRuns = runs.length > 0 ? runs : listRunsLocal();
     return {
-      source: "supabase" as const,
+      source: allCoreFailed ? ("local" as const) : ("supabase" as const),
       channel,
       quota,
       runs: resolvedRuns,
-      activeArc: getActiveArcLocal() ?? deriveArcFromRuns(resolvedRuns),
+      activeArc: cloudArc ?? getActiveArcLocal() ?? deriveArcFromRuns(resolvedRuns),
       trends: trends.length > 0 ? trends : getTrendsLocal(),
       agentLogs: agentLogs.length > 0 ? agentLogs : getAgentLogsLocal(),
       analytics: (qRow?.analytics as AnalyticsSnapshot | null) ?? getAnalyticsSnapshotLocal(),
       dispatchMode: isGitHubDispatchConfigured() ? "github_actions" : "local_python",
-      authRequired: Boolean(process.env.DASHBOARD_API_TOKEN?.trim()),
+      authRequired: isAuthEnforced(),
+      supabaseError: queryErrors.length > 0 ? queryErrors.join(" | ") : undefined,
     };
-  } catch {
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error("[supabase] Unexpected overview error:", message);
     const fallbackRuns = listRunsLocal();
     return {
       source: "local" as const,
@@ -530,17 +530,8 @@ export async function getOverviewData() {
       agentLogs: getAgentLogsLocal(),
       analytics: getAnalyticsSnapshotLocal(),
       dispatchMode: isGitHubDispatchConfigured() ? "github_actions" : "local_python",
-      authRequired: Boolean(process.env.DASHBOARD_API_TOKEN?.trim()),
+      authRequired: isAuthEnforced(),
+      supabaseError: message,
     };
   }
-}
-
-export function checkDashboardAuth(req: Request): boolean {
-  const required = process.env.DASHBOARD_API_TOKEN?.trim();
-  if (!required) return true;
-  const provided =
-    req.headers.get("x-dashboard-token") ??
-    req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ??
-    "";
-  return provided === required;
 }

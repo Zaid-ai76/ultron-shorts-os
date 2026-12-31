@@ -1,12 +1,11 @@
 google-genai
 google-api-python-client
 google-auth
-google-auth-oauthlib
 python-dotenv
 pydantic
 requests
 edge-tts
-
 Pillow
-
-Pillow
+numpy
+pyttsx3
+# Note: google-auth-oauthlib is only needed locally if regenerating YOUTUBE_REFRESH_TOKEN.

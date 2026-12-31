@@ -1,9 +1,10 @@
 import type { Metadata } from "next";
+import { DEFAULT_CHANNEL_CONFIG } from "@/lib/channel";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Ultron Shorts OS v4.0 — CLIPS OF STORY",
-  description: "All-ages YouTube Shorts Studio for CLIPS OF STORY (@STORYMASTERZAID)",
+  title: `Ultron Shorts OS v6.0 — ${DEFAULT_CHANNEL_CONFIG.channel_name}`,
+  description: `All-ages YouTube Shorts Studio for ${DEFAULT_CHANNEL_CONFIG.channel_name} (${DEFAULT_CHANNEL_CONFIG.channel_handle})`,
 };
 
 export default function RootLayout({

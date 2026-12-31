@@ -130,7 +130,7 @@ FALLBACK_CASTS_BY_PILLAR: dict[str, list[dict[str, Any]]] = {
 FALLBACK_GUEST_POOL: list[dict[str, Any]] = [
     {"name": "Farhan", "role": "travelling postman", "gender": "male", "age_group": "young_adult", "outfit_color": "#EA580C", "skin_tone": "#C68642", "hair_style": "short_wavy", "accessory": "hat", "personality": "mysterious"},
     {"name": "Savitri", "role": "flower seller", "gender": "female", "age_group": "adult", "outfit_color": "#059669", "skin_tone": "#A96E44", "hair_style": "bun", "accessory": "scarf", "personality": "observant"},
-    {"name": "Bittu", "role": "bicycle courier kid", "gender": "male", "age_group": "kid", "outfit_color": "#2563EB", "skin_tone": "#E0AC69", "hair_style": "spiky", "accessory": "cap" if False else "hat", "personality": "energetic"},
+    {"name": "Bittu", "role": "bicycle courier kid", "gender": "male", "age_group": "kid", "outfit_color": "#2563EB", "skin_tone": "#E0AC69", "hair_style": "spiky", "accessory": "hat", "personality": "energetic"},
     {"name": "Dr. Kavita", "role": "stern rival scientist", "gender": "female", "age_group": "adult", "outfit_color": "#7C3AED", "skin_tone": "#D99A6C", "hair_style": "bob", "accessory": "glasses", "personality": "strict"},
     {"name": "Raghuveer", "role": "retired station master", "gender": "male", "age_group": "elder", "outfit_color": "#4F46E5", "skin_tone": "#8D5524", "hair_style": "neat_part", "accessory": "badge", "personality": "stern"},
     {"name": "Diya", "role": "clever photographer", "gender": "female", "age_group": "young_adult", "outfit_color": "#E11D48", "skin_tone": "#F1C27D", "hair_style": "ponytail", "accessory": "scarf", "personality": "witty"},
@@ -807,18 +807,6 @@ def _load_analytics_hint() -> str:
         return "Analytics snapshot unreadable."
 
 
-def _stage1_sparks_offline(chosen_pillar: str, trends: list[dict[str, Any]]) -> list[str]:
-    fb_title, fb_premise, _ = FALLBACK_BY_PILLAR.get(chosen_pillar, FALLBACK_BY_PILLAR["everyday_twist_fable"])
-    sparks = [
-        f"{fb_title}: {fb_premise}",
-        f"Spin-off twist inside {chosen_pillar}: a quiet clue everyone missed in the first 5 seconds.",
-        "Cross-generational angle: a grandparent teaches a clever shortcut that beats modern tech.",
-    ]
-    for t in trends[:2]:
-        sparks.append(f"Trend-inspired ({t.get('trend_angle', 'riding_trend')}): {t.get('title')} reimagined for all ages.")
-    return sparks[:5]
-
-
 def _stage1_generate_sparks(
     cfg: ChannelConfig,
     chosen_pillar: str,
@@ -857,7 +845,7 @@ Return ONLY valid JSON: {{"sparks": ["spark 1", "spark 2", "spark 3", "spark 4",
             return sparks
     except Exception as exc:
         print(f"[brain] Stage 1 spark fallback: {exc}")
-    return _stage1_sparks_offline(chosen_pillar, trends)
+    return _stage1_mine_seeds_offline(chosen_pillar, trends)
 
 
 def _ensure_new_arc_in_store(
@@ -1019,11 +1007,13 @@ def select_brief(
 
     emit_event("brain", "started", f"Stage 1 Spark -> [{chosen_pillar}] Part {next_ep}/{TOTAL_ARC_EPISODES}", run_id=run_id)
 
-    sparks = _stage1_mine_seeds_offline(chosen_pillar, trends)
-    if os.getenv("GEMINI_API_KEY", "").strip():
+    has_gemini = bool(os.getenv("GEMINI_API_KEY", "").strip())
+    if has_gemini:
         sparks = _stage1_generate_sparks(cfg, chosen_pillar, active_arc, trends, lessons, analytics_hint, recent_topics)
+    else:
+        sparks = _stage1_mine_seeds_offline(chosen_pillar, trends)
 
-    if not os.getenv("GEMINI_API_KEY", "").strip():
+    if not has_gemini:
         brief = _fallback_brief(
             topic, active_arc, next_ep, chosen_pillar, recent_topics, blocked_pillars, sparks, cfg, lessons, arcs_data
         )

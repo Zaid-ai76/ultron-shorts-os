@@ -16,6 +16,7 @@ from agents.config import (
     record_quota_usage,
     utc_now_iso,
 )
+from agents.supabase_sync import hydrate_run_from_supabase
 from agents.telemetry import emit_event
 
 DEFAULT_SEO_TAGS = [
@@ -25,7 +26,7 @@ DEFAULT_SEO_TAGS = [
 ]
 
 
-def _resolve_run_dir(run_dir: Path | str | None) -> Path:
+def _resolve_run_dir(run_dir: Path | str | None, hydrate_missing: bool = False) -> Path:
     if run_dir is None:
         resolved = get_latest_run_dir()
         if not resolved:
@@ -33,6 +34,8 @@ def _resolve_run_dir(run_dir: Path | str | None) -> Path:
         return resolved
     p = Path(run_dir)
     target = p if p.is_absolute() or p.exists() else (OUTPUT_DIR / run_dir)
+    if not target.exists() and hydrate_missing and not p.is_absolute():
+        hydrate_run_from_supabase(str(run_dir), download_video=False)
     if not target.exists():
         raise FileNotFoundError(f"Run directory not found: {target}")
     return target
@@ -50,6 +53,34 @@ def _verify_channel(youtube: Any, expected_channel_id: str, run_id: str) -> None
         raise RuntimeError(
             f"Channel mismatch! Expected {expected_channel_id}, got {actual_id} ({actual_title})."
         )
+
+
+def _build_pinned_comment(meta: dict[str, Any], cfg: ChannelConfig) -> str:
+    cast_chars = meta.get("cast_characters") or []
+    lead_names: list[str] = []
+    for char in cast_chars:
+        if not isinstance(char, dict):
+            continue
+        name = str(char.get("name", "")).strip()
+        role_low = str(char.get("role", "")).lower()
+        if not name or "narrator" in name.lower() or "narrator" in role_low:
+            continue
+        lead_names.append(name)
+
+    if len(lead_names) >= 2:
+        return (
+            f"Aap hote toh {lead_names[0]} ya {lead_names[1]} kiski side lete? "
+            f"👇 Next story topic comment karo! — {cfg.channel_handle}"
+        )
+    if len(lead_names) == 1:
+        return (
+            f"Aapko {lead_names[0]} ka decision kaisa laga? "
+            f"👇 Next story topic comment karo! — {cfg.channel_handle}"
+        )
+    return (
+        f"Aapko is kahani ka kaunsa twist sabse best laga? "
+        f"👇 Next story topic comment karo! — {cfg.channel_handle}"
+    )
 
 
 def _build_seo_metadata(run_dir: Path, cfg: ChannelConfig) -> dict[str, Any]:
@@ -98,16 +129,7 @@ def _build_seo_metadata(run_dir: Path, cfg: ChannelConfig) -> dict[str, Any]:
         if len(merged_tags) >= 15:
             break
 
-    pinned_comment = (
-        f"Aap hote toh Raju ya Vikram kiski side lete? 👇 Next story topic comment karo! — {cfg.channel_handle}"
-    )
-
-    # Save pinned comment & SEO metadata back into decision.json for dashboard/manual pinning
-    if decision_path.exists():
-        decision["seo_title"] = title
-        decision["seo_tags"] = merged_tags
-        decision["pinned_comment"] = pinned_comment
-        decision_path.write_text(json.dumps(decision, indent=2), encoding="utf-8")
+    pinned_comment = _build_pinned_comment(meta, cfg)
 
     return {
         "title": title,
@@ -119,24 +141,56 @@ def _build_seo_metadata(run_dir: Path, cfg: ChannelConfig) -> dict[str, Any]:
     }
 
 
+def _persist_seo_to_decision(run_dir: Path, resolved: dict[str, Any]) -> None:
+    decision_path = run_dir / "decision.json"
+    if not decision_path.exists():
+        return
+    decision = resolved["decision"]
+    decision["seo_title"] = resolved["title"]
+    decision["seo_tags"] = resolved["tags"]
+    decision["pinned_comment"] = resolved["pinned_comment"]
+    decision_path.write_text(json.dumps(decision, indent=2), encoding="utf-8")
+
+
 def publish_run(
     run_dir: Path | str | None = None,
     publish_live: bool = False,
     cfg: ChannelConfig | None = None,
 ) -> dict[str, Any]:
-    """Upload best_take.mp4 (or promote private -> public) with strict copyright safety blocking."""
+    """Upload best_take.mp4 (or promote private -> public), hydrating from Supabase on ephemeral runners."""
     cfg = cfg or load_channel_config()
-    target_dir = _resolve_run_dir(run_dir)
+    target_dir = _resolve_run_dir(run_dir, hydrate_missing=True)
     run_id = target_dir.name
     video_path = target_dir / "best_take.mp4"
+    result_path = target_dir / "publish_result.json"
 
-    if not video_path.exists() or video_path.stat().st_size == 0:
-        raise FileNotFoundError(f"Missing best_take.mp4 in {target_dir}. Run judge.py first.")
+    # On ephemeral runners where the dir existed partially (or lacked publish_result.json), check Supabase metadata.
+    if not result_path.exists() or not (target_dir / "run_meta.json").exists():
+        hydrate_run_from_supabase(run_id, download_video=False)
+
+    existing_result = json.loads(result_path.read_text(encoding="utf-8")) if result_path.exists() else None
 
     env_live = os.getenv("PUBLISH_LIVE", "false").strip().lower() in {"1", "true", "yes"}
     effective_privacy = "public" if (publish_live or env_live) else cfg.default_privacy
     if effective_privacy not in {"private", "unlisted", "public"}:
         effective_privacy = "private"
+
+    is_promoting_existing = bool(
+        existing_result
+        and existing_result.get("video_id")
+        and effective_privacy == "public"
+        and existing_result.get("privacy_status") != "public"
+    )
+    is_already_public = bool(
+        existing_result
+        and existing_result.get("video_id")
+        and effective_privacy == "public"
+        and existing_result.get("privacy_status") == "public"
+    )
+
+    if is_already_public:
+        print(f"[publisher] Run {run_id} is already published publicly: {existing_result.get('shorts_url')}")
+        return existing_result
 
     resolved = _build_seo_metadata(target_dir, cfg)
     decision = resolved["decision"]
@@ -152,18 +206,18 @@ def publish_run(
                 f"BLOCKED public publishing for {run_id}: failed copyright/originality check ({reason})."
             )
 
+    # Only require/download best_take.mp4 when performing a fresh upload (not when promoting an existing video_id)
+    if not is_promoting_existing and (not video_path.exists() or video_path.stat().st_size == 0):
+        hydrate_run_from_supabase(run_id, download_video=True)
+    if not is_promoting_existing and (not video_path.exists() or video_path.stat().st_size == 0):
+        raise FileNotFoundError(
+            f"Missing best_take.mp4 in {target_dir} (and unavailable in Supabase Storage). Run judge.py first."
+        )
+
     youtube = build_youtube_service()
     _verify_channel(youtube, cfg.channel_id, run_id)
 
-    result_path = target_dir / "publish_result.json"
-    existing_result = json.loads(result_path.read_text(encoding="utf-8")) if result_path.exists() else None
-
-    if (
-        existing_result
-        and existing_result.get("video_id")
-        and effective_privacy == "public"
-        and existing_result.get("privacy_status") != "public"
-    ):
+    if is_promoting_existing and existing_result:
         video_id = existing_result["video_id"]
         print(f"[publisher] Promoting existing private Short {video_id} to PUBLIC...")
         youtube.videos().update(
@@ -179,6 +233,7 @@ def publish_run(
         existing_result["published_live_at"] = utc_now_iso()
         existing_result["pinned_comment"] = resolved["pinned_comment"]
         result_path.write_text(json.dumps(existing_result, indent=2), encoding="utf-8")
+        _persist_seo_to_decision(target_dir, resolved)
 
         meta_path = target_dir / "run_meta.json"
         if meta_path.exists():
@@ -240,6 +295,7 @@ def publish_run(
         "published_live_at": utc_now_iso() if effective_privacy == "public" else None,
     }
     result_path.write_text(json.dumps(publish_result, indent=2), encoding="utf-8")
+    _persist_seo_to_decision(target_dir, resolved)
 
     meta_path = target_dir / "run_meta.json"
     if meta_path.exists():

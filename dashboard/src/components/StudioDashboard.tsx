@@ -11,14 +11,14 @@ import {
   ChevronDown,
   ChevronUp,
   Clapperboard,
-  Cloud,
   Copy,
   ExternalLink,
   Flame,
   Gauge,
-  HardDrive,
   History,
   Layers,
+  Lock,
+  LogOut,
   MessageSquare,
   Play,
   Radar,
@@ -42,6 +42,7 @@ import type {
   TakeScore,
   TrendItem,
 } from "@/lib/data";
+import { DEFAULT_CHANNEL_CONFIG } from "@/lib/channel";
 import { getSupabaseBrowserClient } from "@/lib/supabase";
 
 interface OverviewResponse {
@@ -55,6 +56,7 @@ interface OverviewResponse {
   agentLogs: AgentLogEntry[];
   analytics: AnalyticsSnapshot | null;
   authRequired: boolean;
+  supabaseError?: string;
 }
 
 const TAKE_SLOTS = [
@@ -162,7 +164,10 @@ export default function StudioDashboard() {
   const [selectedTakeFile, setSelectedTakeFile] = useState<string>("best_take.mp4");
   const [activeLibraryTab, setActiveLibraryTab] = useState<"runs" | "trends">("runs");
   const [topicInput, setTopicInput] = useState("");
-  const [apiToken, setApiToken] = useState("");
+  const [authLocked, setAuthLocked] = useState(false);
+  const [loginInput, setLoginInput] = useState("");
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginBusy, setLoginBusy] = useState(false);
   const [busyAction, setBusyAction] = useState<null | "generate" | "approve">(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -176,9 +181,27 @@ export default function StudioDashboard() {
 
   const loadOverview = useCallback(async () => {
     try {
-      const res = await fetch("/api/overview", { cache: "no-store" });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const res = await fetch("/api/overview", {
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+      if (res.status === 401) {
+        setAuthLocked(true);
+        setLoginError(null);
+        return;
+      }
+      if (!res.ok) {
+        let msg = `HTTP ${res.status}`;
+        try {
+          const errJson = (await res.json()) as { error?: string };
+          if (errJson.error) msg = errJson.error;
+        } catch {
+          // keep HTTP status text
+        }
+        throw new Error(msg);
+      }
       const json = (await res.json()) as OverviewResponse;
+      setAuthLocked(false);
       setData(json);
       setLiveLogs(json.agentLogs ?? []);
       setSelectedRunId((prev) =>
@@ -186,6 +209,12 @@ export default function StudioDashboard() {
           ? prev
           : json.runs[0]?.run_id ?? null
       );
+      if (json.supabaseError) {
+        setBanner({
+          kind: "err",
+          text: `Supabase query warning: ${json.supabaseError}`,
+        });
+      }
     } catch (err) {
       setBanner({
         kind: "err",
@@ -193,6 +222,46 @@ export default function StudioDashboard() {
       });
     }
   }, []);
+
+  async function handleLoginSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setLoginBusy(true);
+    setLoginError(null);
+    try {
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ token: loginInput.trim() }),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !json.ok) {
+        throw new Error(json.error || `HTTP ${res.status}`);
+      }
+      setLoginInput("");
+      setAuthLocked(false);
+      setBanner(null);
+      await loadOverview();
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoginBusy(false);
+    }
+  }
+
+  async function handleLogout() {
+    try {
+      await fetch("/api/auth/logout", {
+        method: "POST",
+        credentials: "same-origin",
+      });
+    } finally {
+      setData(null);
+      setLiveLogs([]);
+      setAuthLocked(true);
+      setLoginError(null);
+    }
+  }
 
   useEffect(() => {
     loadOverview();
@@ -314,9 +383,10 @@ export default function StudioDashboard() {
     winnerTake?.title ??
     activeRun?.topic ??
     "";
+  const activeChannel = data?.channel ?? DEFAULT_CHANNEL_CONFIG;
   const seoDescription =
     winnerTake?.description ??
-    `${activeRun?.topic ?? ""}\n\nSubscribe to CLIPS OF STORY (@STORYMASTERZAID)!\n#Shorts #HindiStories #StoryTime #ClipsOfStory`;
+    `${activeRun?.topic ?? ""}\n\nSubscribe to ${activeChannel.channel_name} (${activeChannel.channel_handle})!\n#Shorts #HindiStories #StoryTime #ClipsOfStory`;
   const seoTags = (
     activeRun?.decision?.seo_tags ??
     activeRun?.publish_result?.tags ??
@@ -326,7 +396,7 @@ export default function StudioDashboard() {
   const pinnedComment =
     activeRun?.decision?.pinned_comment ??
     activeRun?.publish_result?.pinned_comment ??
-    "Aapko kaunsa twist sabse best laga? Next part comment karo! — @STORYMASTERZAID";
+    `Aapko kaunsa twist sabse best laga? Next part comment karo! — ${activeChannel.channel_handle}`;
 
   async function handleCopy(key: string, text: string) {
     try {
@@ -350,13 +420,18 @@ export default function StudioDashboard() {
           : `Running Scout → Brain → Creator → Judge${chosenTopic ? ` for "${chosenTopic}"` : ""}...`,
     });
     try {
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (apiToken.trim()) headers["x-dashboard-token"] = apiToken.trim();
       const res = await fetch("/api/runs/generate", {
         method: "POST",
-        headers,
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
         body: JSON.stringify({ topic: chosenTopic }),
       });
+      if (res.status === 401) {
+        setAuthLocked(true);
+        setLoginError("Your session expired. Please sign in again.");
+        setBanner(null);
+        return;
+      }
       const json = (await res.json()) as {
         ok?: boolean;
         error?: string;
@@ -395,12 +470,16 @@ export default function StudioDashboard() {
           : `Publishing ${activeRun.run_id} (best_take.mp4) live to YouTube...`,
     });
     try {
-      const headers: Record<string, string> = {};
-      if (apiToken.trim()) headers["x-dashboard-token"] = apiToken.trim();
       const res = await fetch(`/api/runs/${activeRun.run_id}/approve`, {
         method: "POST",
-        headers,
+        credentials: "same-origin",
       });
+      if (res.status === 401) {
+        setAuthLocked(true);
+        setLoginError("Your session expired. Please sign in again.");
+        setBanner(null);
+        return;
+      }
       const json = (await res.json()) as {
         ok?: boolean;
         error?: string;
@@ -441,10 +520,10 @@ export default function StudioDashboard() {
           <div>
             <div className="flex flex-wrap items-center gap-2.5">
               <h1 className="text-lg font-semibold tracking-tight text-[#FAFAFA]">
-                {data?.channel.channel_name ?? "CLIPS OF STORY"}
+                {activeChannel.channel_name}
               </h1>
               <span className="rounded-md border border-[#27272A] bg-[#18181B] px-2.5 py-0.5 text-[13px] font-medium text-[#A1A1AA]">
-                {data?.channel.channel_handle ?? "@STORYMASTERZAID"}
+                {activeChannel.channel_handle}
               </span>
               <span className="inline-flex items-center gap-1.5 rounded-md border border-[#27272A] bg-[#111114] px-2.5 py-0.5 text-[13px] font-medium text-[#FAFAFA]">
                 <span
@@ -462,13 +541,24 @@ export default function StudioDashboard() {
               </span>
             </div>
             <p className="mt-0.5 font-mono text-[13px] text-[#A1A1AA]">
-              {data?.channel.channel_id ?? "UCn2_fCacaM4v8gK5wHChBQQ"} ·{" "}
+              {activeChannel.channel_id} ·{" "}
               {data?.dispatchMode === "github_actions" ? "GitHub Actions Dispatch" : "Local Python Runner"}
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {data?.authRequired && !authLocked && (
+            <button
+              type="button"
+              onClick={handleLogout}
+              disabled={busyAction !== null}
+              className="studio-interactive inline-flex h-10 items-center gap-2 rounded-lg border border-[#27272A] bg-[#111114] px-3 text-sm font-medium text-[#A1A1AA] hover:bg-[#18181B] hover:text-[#FAFAFA] active:scale-[0.98] disabled:opacity-50"
+            >
+              <LogOut className="h-4 w-4" />
+              Sign Out
+            </button>
+          )}
           <button
             type="button"
             onClick={loadOverview}
@@ -673,15 +763,6 @@ export default function StudioDashboard() {
             placeholder="What if internet disappeared for 7 days? (Leave blank for Scout + Brain auto-pick)"
             className="h-12 flex-1 rounded-lg border border-[#27272A] bg-[#09090B] px-4 text-sm text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#6366F1] focus:outline-none"
           />
-          {data?.authRequired && (
-            <input
-              type="password"
-              value={apiToken}
-              onChange={(e) => setApiToken(e.target.value)}
-              placeholder="DASHBOARD_API_TOKEN"
-              className="h-12 w-full rounded-lg border border-[#27272A] bg-[#09090B] px-4 text-sm text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#6366F1] focus:outline-none md:w-56"
-            />
-          )}
           <button
             type="submit"
             disabled={busyAction !== null}
@@ -1261,6 +1342,66 @@ export default function StudioDashboard() {
           </div>
         )}
       </section>
+
+      {/* STUDIO SIGN-IN MODAL (HttpOnly cookie session, zero manual header pasting) */}
+      {authLocked && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="studio-signin-title"
+        >
+          <form
+            onSubmit={handleLoginSubmit}
+            className="studio-card animate-studio-enter w-full max-w-sm rounded-xl p-6 space-y-5"
+          >
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-[#6366F1]/40 bg-[#6366F1]/10 text-[#A5B4FC]">
+                <Lock className="h-5 w-5" />
+              </div>
+              <div>
+                <h2 id="studio-signin-title" className="text-base font-semibold text-[#FAFAFA]">
+                  Sign in to Studio
+                </h2>
+                <p className="text-[13px] text-[#A1A1AA]">
+                  Enter your dashboard passcode once for a 30-day session.
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <label
+                htmlFor="studio-passcode"
+                className="block text-[13px] font-medium text-[#A1A1AA]"
+              >
+                Dashboard Passcode
+              </label>
+              <input
+                id="studio-passcode"
+                type="password"
+                autoFocus
+                required
+                value={loginInput}
+                onChange={(e) => setLoginInput(e.target.value)}
+                placeholder="Enter passcode"
+                className="h-11 w-full rounded-lg border border-[#27272A] bg-[#09090B] px-3.5 text-sm text-[#FAFAFA] placeholder:text-[#71717A] focus:border-[#6366F1] focus:outline-none"
+              />
+              {loginError && (
+                <p className="text-[13px] font-medium text-[#FCA5A5]">{loginError}</p>
+              )}
+            </div>
+
+            <button
+              type="submit"
+              disabled={loginBusy || !loginInput.trim()}
+              className="studio-interactive inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-[#6366F1] px-4 text-sm font-semibold text-[#FAFAFA] hover:bg-[#5558E6] active:scale-[0.98] disabled:opacity-50"
+            >
+              <Lock className="h-4 w-4" />
+              {loginBusy ? "Signing in..." : "Unlock Mission Control"}
+            </button>
+          </form>
+        </div>
+      )}
 
       {/* PUBLISH LIVE CONFIRMATION MODAL (SOLID CRISP SURFACE, ZERO BLUR) */}
       {confirmOpen && activeRun && (

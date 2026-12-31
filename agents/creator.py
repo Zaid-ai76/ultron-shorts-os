@@ -40,7 +40,6 @@ from agents.config import (
     generate_run_id,
     get_gemini_model,
     get_visual_mode,
-    is_image_gen_enabled,
     load_channel_config,
     load_series_bible,
     load_story_bible,
@@ -1052,10 +1051,12 @@ def _render_scene_movie_clip(
     total_episodes: int = 10,
     companions: list[dict[str, Any]] | None = None,
     accent_hex: str = "#F59E0B",
+    channel_name: str = "CLIPS OF STORY",
 ) -> dict[str, Any]:
     """Stream animated 12fps RGB24 frames straight to FFmpeg stdin -> 24fps H.264 MP4."""
     duration = float(vo_info["duration_sec"])
     num_frames = max(12, int(round(duration * ANIM_FPS)))
+    actual_duration_sec = round(num_frames / ANIM_FPS, 4)
     is_chai_pillar = format_mode == "raju_chai_corner"
 
     bg_cache = _build_static_background(width, height, format_mode, beat.scene_number, beat.is_punchline, story_bible)
@@ -1073,10 +1074,12 @@ def _render_scene_movie_clip(
     ink = (24, 16, 12)
     accent = _hex_to_rgb(accent_hex, (245, 158, 11))
     short_topic = textwrap.shorten(topic, width=32, placeholder="...")
-    footer_label = story_bible.get("formats", {}).get(format_mode, {}).get("label", "CLIPS OF STORY").upper()
+    footer_label = story_bible.get("formats", {}).get(format_mode, {}).get("label", channel_name).upper()
 
     # Deterministic blink cycle period (2.5 - 4.0s)
-    blink_period = 2.6 + (abs(hash(speaker["id"])) % 14) * 0.1
+    import zlib
+
+    blink_period = 2.6 + (zlib.crc32(speaker["id"].encode("utf-8")) % 14) * 0.1
     entering_from_left = beat.scene_number % 2 == 1
 
     cmd = [
@@ -1210,30 +1213,59 @@ def _render_scene_movie_clip(
     if proc.returncode != 0:
         raise RuntimeError(f"FFmpeg rawvideo pipe failed for scene {beat.scene_number}:\n{stderr[-1000:]}")
 
-    return {"scene_number": beat.scene_number, "mp4_path": out_mp4, "duration_sec": duration}
+    return {
+        "scene_number": beat.scene_number,
+        "mp4_path": out_mp4,
+        "duration_sec": actual_duration_sec,
+        "num_frames": num_frames,
+    }
+
+
+def _pad_scene_audio_to_wav(
+    ffmpeg_path: str,
+    src_mp3: Path,
+    out_wav: Path,
+    target_duration_sec: float,
+) -> Path:
+    """Normalize a scene voiceover to 44.1kHz mono PCM WAV padded/trimmed to exact scene duration."""
+    dur = max(0.5, float(target_duration_sec))
+    cmd = [
+        ffmpeg_path, "-y",
+        "-i", str(src_mp3),
+        "-af", f"apad=whole_dur={dur:.4f}",
+        "-t", f"{dur:.4f}",
+        "-ar", "44100",
+        "-ac", "1",
+        "-c:a", "pcm_s16le",
+        str(out_wav),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0 or not out_wav.exists() or out_wav.stat().st_size == 0:
+        raise RuntimeError(f"FFmpeg audio padding failed for {src_mp3.name}:\n{proc.stderr[-800:]}")
+    return out_wav
 
 
 def _assemble_take_mp4(
     ffmpeg_path: str,
     run_dir: Path,
     scene_mp4s: list[Path],
-    scene_mp3s: list[Path],
+    scene_wavs: list[Path],
     output_mp4: Path,
     total_duration: float,
     take_number: int,
 ) -> None:
-    """Concat scene clips + scene voiceovers + subtle -36dB copyright-safe pink ambient bed."""
+    """Concat scene clips + duration-locked scene WAVs + subtle copyright-safe pink ambient bed."""
     vlist = run_dir / f"_vlist_{take_number}.txt"
     alist = run_dir / f"_alist_{take_number}.txt"
     vlist.write_text("\n".join(f"file '{p.name}'" for p in scene_mp4s) + "\n", encoding="utf-8")
-    alist.write_text("\n".join(f"file '{p.name}'" for p in scene_mp3s) + "\n", encoding="utf-8")
+    alist.write_text("\n".join(f"file '{p.name}'" for p in scene_wavs) + "\n", encoding="utf-8")
 
-    # Single fast mux pass: stream-copy H.264 video, mix VO + subtle synthesized ambient bed
+    # Single fast mux pass: stream-copy H.264 video, mix aligned PCM VO + subtle ducked ambient bed
     audio_filter = (
-        f"anoisesrc=c=pink:r=44100:d={total_duration:.2f}:a=0.015,lowpass=f=420[amb];"
-        f"[1:a]apad=pad_dur={total_duration:.2f},atrim=0:{total_duration:.2f},volume=1.0,asplit=2[vo_sc][vo_mix];"
+        f"anoisesrc=c=pink:r=44100:d={total_duration:.3f}:a=0.015,lowpass=f=420[amb];"
+        f"[1:a]atrim=0:{total_duration:.3f},asetpts=PTS-STARTPTS,volume=1.0,asplit=2[vo_sc][vo_mix];"
         f"[amb][vo_sc]sidechaincompress=threshold=0.03:ratio=8:attack=15:release=250[amb_ducked];"
-        f"[vo_mix][amb_ducked]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+        f"[vo_mix][amb_ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
     )
     cmd = [
         ffmpeg_path, "-y",
@@ -1242,7 +1274,7 @@ def _assemble_take_mp4(
         "-filter_complex", audio_filter,
         "-map", "0:v:0",
         "-map", "[aout]",
-        "-t", f"{total_duration:.2f}",
+        "-t", f"{total_duration:.3f}",
         "-c:v", "copy",
         "-c:a", "aac", "-b:a", "192k",
         "-movflags", "+faststart",
@@ -1292,8 +1324,8 @@ def create_shorts_run(
     cast_map = {c["id"]: c for c in cast_characters}
 
     actual_run_id = run_id or generate_run_id()
-    emit_event("creator", "started", f"v5.0 Movie Engine [{format_mode}] ({len(cast_characters)} cast)", run_id=actual_run_id)
-    print(f"[creator] Starting v5.0 run {actual_run_id} [{format_mode}] | ENABLE_IMAGE_GEN={is_image_gen_enabled()} | cast={[c['name'] for c in cast_characters]}")
+    emit_event("creator", "started", f"v6.0 Movie Engine [{format_mode}] ({len(cast_characters)} cast)", run_id=actual_run_id)
+    print(f"[creator] Starting v6.0 run {actual_run_id} [{format_mode}] | cast={[c['name'] for c in cast_characters]}")
 
     pkg = _pick_story_package(cfg, story_bible, topic, cast_characters, brief=brief)
     run_dir = OUTPUT_DIR / actual_run_id
@@ -1308,22 +1340,22 @@ def create_shorts_run(
         vo_results = synthesize_scenes_parallel(take.scenes, cast_map, run_dir, take_num, ffmpeg_path, locked_narrator=locked_narrator)
         audio_total = sum(float(r["duration_sec"]) for r in vo_results)
 
-        # v6.0 90s target window diagnostic (85-105s, target ~92s)
+        # v6.0 90s target window: pad scene durations (matching per-scene silence WAVs added below!)
         if audio_total < MIN_SHORT_DURATION_SEC:
-            print(f"[creator] Diagnostic: audio is {audio_total:.1f}s (< 85s floor); pacing beats smoothly to {TARGET_SHORT_DURATION_SEC:.0f}s.")
+            print(f"[creator] Diagnostic: audio is {audio_total:.1f}s (< 85s floor); padding each scene evenly with aligned silence to {TARGET_SHORT_DURATION_SEC:.0f}s.")
             pad_extra = (TARGET_SHORT_DURATION_SEC - audio_total) / max(1, len(vo_results))
             for r in vo_results:
                 r["duration_sec"] = round(float(r["duration_sec"]) + pad_extra, 3)
-            total_duration = TARGET_SHORT_DURATION_SEC
+            target_total_duration = TARGET_SHORT_DURATION_SEC
         elif audio_total > MAX_SHORT_DURATION_SEC:
             print(f"[creator] Diagnostic: audio is {audio_total:.1f}s (> 105s target); capping at {min(MAX_SHORT_DURATION_SEC, float(cfg.max_duration_sec)):.1f}s.")
-            total_duration = min(MAX_SHORT_DURATION_SEC, float(cfg.max_duration_sec))
+            target_total_duration = min(MAX_SHORT_DURATION_SEC, float(cfg.max_duration_sec))
         else:
-            total_duration = audio_total + 0.3
+            target_total_duration = audio_total
 
         print(f"[creator] Parallel rawvideo render ({max_workers} workers) for take_{take_num}.mp4...")
         default_char = cast_characters[0]
-        scene_outputs: dict[int, Path] = {}
+        scene_outputs: dict[int, dict[str, Any]] = {}
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futs = {
                 pool.submit(
@@ -1343,19 +1375,34 @@ def create_shorts_run(
                     total_episodes,
                     [c for cid, c in cast_map.items() if cid != beat.character_id][:2],
                     locked_accent,
+                    cfg.channel_name,
                 ): beat.scene_number
                 for i, beat in enumerate(take.scenes)
             }
             for fut in as_completed(futs):
                 res = fut.result()
-                scene_outputs[res["scene_number"]] = res["mp4_path"]
+                scene_outputs[res["scene_number"]] = res
 
-        ordered_mp4s = [scene_outputs[b.scene_number] for b in take.scenes]
-        ordered_mp3s = [r["mp3_path"] for r in vo_results]
+        ordered_mp4s: list[Path] = []
+        ordered_mp3s: list[Path] = []
+        ordered_wavs: list[Path] = []
+        rendered_total_dur = 0.0
+        for i, beat in enumerate(take.scenes):
+            sc_info = scene_outputs[beat.scene_number]
+            sc_dur = float(sc_info["duration_sec"])
+            src_mp3 = vo_results[i]["mp3_path"]
+            pad_wav = run_dir / f"_vo_pad_{take_num}_{beat.scene_number}.wav"
+            _pad_scene_audio_to_wav(ffmpeg_path, src_mp3, pad_wav, sc_dur)
+            ordered_mp4s.append(sc_info["mp4_path"])
+            ordered_mp3s.append(src_mp3)
+            ordered_wavs.append(pad_wav)
+            rendered_total_dur += sc_dur
+
+        total_duration = min(target_total_duration, rendered_total_dur) if audio_total > MAX_SHORT_DURATION_SEC else rendered_total_dur
         out_mp4 = run_dir / f"take_{take_num}.mp4"
-        _assemble_take_mp4(ffmpeg_path, run_dir, ordered_mp4s, ordered_mp3s, out_mp4, total_duration, take_num)
+        _assemble_take_mp4(ffmpeg_path, run_dir, ordered_mp4s, ordered_wavs, out_mp4, total_duration, take_num)
 
-        for p in [*ordered_mp4s, *ordered_mp3s]:
+        for p in [*ordered_mp4s, *ordered_mp3s, *ordered_wavs]:
             p.unlink(missing_ok=True)
 
         takes_meta.append(

@@ -17,7 +17,11 @@ import requests
 from agents.config import (
     ANALYTICS_SNAPSHOT_PATH,
     CACHE_DIR,
+    DEFAULT_CHANNEL_ID,
+    LESSONS_LEARNED_PATH,
     OUTPUT_DIR,
+    SERIES_BIBLE_PATH,
+    STORY_ARCS_PATH,
     get_supabase_config,
     load_quota_log,
     today_utc,
@@ -27,6 +31,11 @@ from agents.telemetry import emit_event
 
 DEFAULT_BUCKET = os.getenv("SUPABASE_MEDIA_BUCKET", "ultron-media").strip() or "ultron-media"
 VIDEO_FILES = ("take_1.mp4", "take_2.mp4", "take_3.mp4", "best_take.mp4")
+STUDIO_STATE_FILES: dict[str, Path] = {
+    "story_arcs": STORY_ARCS_PATH,
+    "series_bible": SERIES_BIBLE_PATH,
+    "lessons_learned": LESSONS_LEARNED_PATH,
+}
 
 
 def _headers(service_key: str, content_type: str = "application/json", prefer: str | None = None) -> dict[str, str]:
@@ -137,6 +146,204 @@ def _post_with_schema_drift_retry(
     return resp
 
 
+def fetch_run_from_supabase(run_id: str) -> dict[str, Any] | None:
+    """Fetch a single run row from Supabase `runs` by `run_id`."""
+    cfg = get_supabase_config()
+    if not cfg or not run_id:
+        return None
+    supabase_url, service_key = cfg
+    endpoint = f"{supabase_url}/rest/v1/runs"
+    headers = {
+        "apikey": service_key,
+        "Authorization": f"Bearer {service_key}",
+    }
+    try:
+        resp = requests.get(
+            endpoint,
+            headers=headers,
+            params={"run_id": f"eq.{run_id}", "select": "*", "limit": "1"},
+            timeout=15,
+        )
+        if not resp.ok:
+            print(f"[supabase] Warning: fetch run {run_id} failed ({resp.status_code}): {resp.text[:200]}")
+            return None
+        rows = resp.json()
+        return rows[0] if isinstance(rows, list) and rows else None
+    except Exception as exc:
+        print(f"[supabase] Warning: fetch run {run_id} unreachable ({exc})")
+        return None
+
+
+def download_storage_file(
+    object_path: str,
+    local_path: Path,
+    public_url: str | None = None,
+) -> bool:
+    """Download a media artifact from Supabase Storage to `local_path`."""
+    cfg = get_supabase_config()
+    if not cfg:
+        return False
+    supabase_url, service_key = cfg
+    candidates: list[tuple[str, dict[str, str]]] = []
+    if public_url:
+        candidates.append((public_url, {}))
+    candidates.append(
+        (
+            f"{supabase_url}/storage/v1/object/{DEFAULT_BUCKET}/{object_path}",
+            {"apikey": service_key, "Authorization": f"Bearer {service_key}"},
+        )
+    )
+
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = local_path.with_suffix(local_path.suffix + ".part")
+    for url, headers in candidates:
+        try:
+            with requests.get(url, headers=headers, stream=True, timeout=180) as resp:
+                if not resp.ok:
+                    print(f"[supabase] Storage download failed ({resp.status_code}) for {object_path}")
+                    continue
+                bytes_written = 0
+                with tmp_path.open("wb") as fh:
+                    for chunk in resp.iter_content(chunk_size=1024 * 256):
+                        if chunk:
+                            fh.write(chunk)
+                            bytes_written += len(chunk)
+                if bytes_written == 0:
+                    tmp_path.unlink(missing_ok=True)
+                    continue
+                tmp_path.replace(local_path)
+                print(f"[supabase] Downloaded {object_path} ({bytes_written / (1024 * 1024):.2f} MB) -> {local_path}")
+                return True
+        except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
+            print(f"[supabase] Storage download error for {object_path}: {exc}")
+    return False
+
+
+def hydrate_run_from_supabase(run_id: str, download_video: bool = True) -> dict[str, Any] | None:
+    """Restore a run's JSON metadata (and optionally best_take.mp4) onto an ephemeral runner."""
+    row = fetch_run_from_supabase(run_id)
+    if not row:
+        return None
+    target_dir = OUTPUT_DIR / run_id
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    for json_field, filename in (
+        ("meta", "run_meta.json"),
+        ("decision", "decision.json"),
+        ("publish_result", "publish_result.json"),
+    ):
+        data = row.get(json_field)
+        fp = target_dir / filename
+        if isinstance(data, dict) and not fp.exists():
+            fp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    if download_video:
+        best_path = target_dir / "best_take.mp4"
+        if not best_path.exists() or best_path.stat().st_size == 0:
+            video_urls = row.get("video_urls") if isinstance(row.get("video_urls"), dict) else {}
+            download_storage_file(
+                object_path=f"runs/{run_id}/best_take.mp4",
+                local_path=best_path,
+                public_url=video_urls.get("best_take.mp4"),
+            )
+    return row
+
+
+def push_studio_state(state_key: str, local_path: Path) -> bool:
+    """Upsert a local JSON state file into Supabase `studio_state`."""
+    cfg = get_supabase_config()
+    if not cfg or not local_path.exists():
+        return False
+    try:
+        value = json.loads(local_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[supabase] Warning: failed to read {local_path.name} for state sync ({exc})")
+        return False
+
+    supabase_url, service_key = cfg
+    endpoint = f"{supabase_url}/rest/v1/studio_state?on_conflict=key"
+    payload = {
+        "key": state_key,
+        "value": value,
+        "updated_at": utc_now_iso(),
+    }
+    try:
+        resp = requests.post(
+            endpoint,
+            headers=_headers(service_key, prefer="resolution=merge-duplicates,return=minimal"),
+            json=payload,
+            timeout=15,
+        )
+        if not resp.ok:
+            print(f"[supabase] Warning: studio_state upsert '{state_key}' failed ({resp.status_code}): {resp.text[:200]}")
+            return False
+        return True
+    except Exception as exc:
+        print(f"[supabase] Warning: studio_state upsert '{state_key}' unreachable ({exc})")
+        return False
+
+
+def pull_studio_state(state_key: str, local_path: Path) -> bool:
+    """Download a JSON state object from Supabase `studio_state` when missing or stale."""
+    cfg = get_supabase_config()
+    if not cfg:
+        return False
+    supabase_url, service_key = cfg
+    endpoint = f"{supabase_url}/rest/v1/studio_state"
+    headers = {
+        "apikey": service_key,
+        "Authorization": f"Bearer {service_key}",
+    }
+    try:
+        resp = requests.get(
+            endpoint,
+            headers=headers,
+            params={"key": f"eq.{state_key}", "select": "value,updated_at", "limit": "1"},
+            timeout=15,
+        )
+        if not resp.ok:
+            print(f"[supabase] Warning: studio_state fetch '{state_key}' failed ({resp.status_code}): {resp.text[:200]}")
+            return False
+        rows = resp.json()
+        if not isinstance(rows, list) or not rows:
+            return False
+        value = rows[0].get("value")
+        if value is None:
+            return False
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        local_path.write_text(json.dumps(value, indent=2), encoding="utf-8")
+        print(f"[supabase] Pulled studio_state '{state_key}' -> {local_path.name}")
+        return True
+    except Exception as exc:
+        print(f"[supabase] Warning: studio_state fetch '{state_key}' unreachable ({exc})")
+        return False
+
+
+def sync_studio_state_down() -> dict[str, bool]:
+    """Restore story_arcs, series_bible, and lessons_learned from Supabase on ephemeral runners."""
+    results: dict[str, bool] = {}
+    if not get_supabase_config():
+        return results
+    for key, fp in STUDIO_STATE_FILES.items():
+        if not fp.exists():
+            results[key] = pull_studio_state(key, fp)
+        else:
+            results[key] = False
+    return results
+
+
+def sync_studio_state_up() -> dict[str, bool]:
+    """Persist story_arcs, series_bible, and lessons_learned to Supabase."""
+    results: dict[str, bool] = {}
+    if not get_supabase_config():
+        return results
+    for key, fp in STUDIO_STATE_FILES.items():
+        if fp.exists():
+            results[key] = push_studio_state(key, fp)
+    return results
+
+
 def sync_run_to_supabase(run_dir: Path | str, upload_media: bool = True) -> bool:
     """Upsert a run directory's metadata, judge decision, publish result, and media URLs to Supabase."""
     cfg = get_supabase_config()
@@ -172,6 +379,10 @@ def sync_run_to_supabase(run_dir: Path | str, upload_media: bool = True) -> bool
                 video_urls[filename] = _public_storage_url(
                     supabase_url, DEFAULT_BUCKET, f"runs/{run_id}/{filename}"
                 )
+        if not video_urls:
+            existing_row = fetch_run_from_supabase(run_id)
+            if existing_row and isinstance(existing_row.get("video_urls"), dict):
+                video_urls = existing_row["video_urls"]
 
     status = (
         f"published_{publish_result['privacy_status']}"
@@ -181,7 +392,7 @@ def sync_run_to_supabase(run_dir: Path | str, upload_media: bool = True) -> bool
 
     row = {
         "run_id": run_id,
-        "channel_id": meta.get("channel_id", "UCn2_fCacaM4v8gK5wHChBQQ"),
+        "channel_id": meta.get("channel_id", DEFAULT_CHANNEL_ID),
         "topic": meta.get("topic") or (decision or {}).get("topic") or run_id,
         "angle": meta.get("angle"),
         "visual_mode": meta.get("visual_mode", "animated_story"),

@@ -27,6 +27,7 @@ STORY_ARCS_PATH = OUTPUT_DIR / "story_arcs.json"
 SERIES_BIBLE_PATH = OUTPUT_DIR / "series_bible.json"
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_CHANNEL_ID = "UCn2_fCacaM4v8gK5wHChBQQ"
 DAILY_YOUTUBE_QUOTA_LIMIT = 10_000
 
 # Hard ban: never copy, adapt, or paraphrase the reference video's schoolboy attendance plot.
@@ -212,11 +213,6 @@ def get_visual_mode() -> str:
     """Return visual mode, defaulting to 'animated_story' (no stock-video keys required)."""
     mode = os.getenv("VISUAL_MODE", "animated_story").strip().lower()
     return mode if mode in {"animated_story", "stock"} else "animated_story"
-
-
-def is_image_gen_enabled() -> bool:
-    """Return True only when ENABLE_IMAGE_GEN=true (skips deprecated Imagen calls by default)."""
-    return os.getenv("ENABLE_IMAGE_GEN", "false").strip().lower() in {"1", "true", "yes"}
 
 
 def load_story_bible(path: Path = STORY_BIBLE_PATH) -> dict[str, Any]:

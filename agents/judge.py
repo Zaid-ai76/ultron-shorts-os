@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,12 @@ RISKY_COPYRIGHT_TERMS = {
     "watermark", "t-series", "netflix", "disney", "doraemon", "shinchan",
     "chhota bheem", "taarak mehta",
 }
+
+_CHAI_NAME_RE = re.compile(r"\b(raju|vikram|seth)\b", flags=re.IGNORECASE)
+
+
+def _find_chai_character_leaks(text: str) -> list[str]:
+    return sorted({m.group(1).lower() for m in _CHAI_NAME_RE.finditer(text or "")})
 
 
 class TakeScore(BaseModel):
@@ -128,8 +135,11 @@ def _advance_story_arc(decision: dict[str, Any], meta: dict[str, Any]) -> None:
     if not active or active.get("arc_id") != arc_id:
         return
 
+    cur_pillar = str(meta.get("content_pillar") or meta.get("format_mode") or "")
     active["episode_number"] = int(ep_num)
     updated_recap = str(decision.get("updated_recap_summary") or "").strip()
+    if cur_pillar != "raju_chai_corner" and _find_chai_character_leaks(updated_recap):
+        updated_recap = ""
     if updated_recap:
         active["recap_summary"] = updated_recap[:320]
     elif meta.get("topic"):
@@ -139,6 +149,8 @@ def _advance_story_arc(decision: dict[str, Any], meta: dict[str, Any]) -> None:
     if loops and int(ep_num) > 1:
         loops.pop(0)  # resolved oldest open loop
     new_loop = str(decision.get("new_open_loop") or "").strip()
+    if cur_pillar != "raju_chai_corner" and _find_chai_character_leaks(new_loop):
+        new_loop = ""
     if new_loop and int(ep_num) < int(active.get("total_episodes", 10)):
         loops.append(new_loop[:160])
     active["open_loops"] = loops[:4]
@@ -378,11 +390,24 @@ Return ONLY valid JSON:
         if sb and meta.get("arc_id") and sb.get("arc_id") == meta.get("arc_id"):
             s.series_consistency = max(s.series_consistency, 92)
         if cur_pillar != "raju_chai_corner":
-            cast_names_low = " ".join(str(c.get("name", "")).lower() for c in meta.get("cast_characters", []) if isinstance(c, dict))
-            if any(tok in cast_names_low.split() for tok in ("raju", "vikram", "seth")):
+            leak_sources = {
+                "cast": " ".join(str(c.get("name", "")) for c in meta.get("cast_characters", []) if isinstance(c, dict)),
+                "topic": str(meta.get("topic") or ""),
+                "title": str(take_entry.get("title") or ""),
+                "hook": str(take_entry.get("hook") or ""),
+                "narration": str(take_entry.get("narration") or ""),
+                "open_loops": " ".join(str(x) for x in (meta.get("open_loops") or [])) + " " + str(parsed.new_open_loop or ""),
+                "recap_summary": str(meta.get("recap_summary") or "") + " " + str(parsed.updated_recap_summary or ""),
+            }
+            leaked_fields = []
+            for field_name, field_text in leak_sources.items():
+                hits = _find_chai_character_leaks(field_text)
+                if hits:
+                    leaked_fields.append(f"{field_name}:{','.join(hits)}")
+            if leaked_fields:
                 s.series_consistency = min(s.series_consistency, 35)
                 s.copyright_safe = False
-                s.safety_notes = f"{s.safety_notes}; chai trio leaked into {cur_pillar}"
+                s.safety_notes = f"{s.safety_notes}; chai character leaked into {cur_pillar} ({'; '.join(leaked_fields)})"
         if not s.copyright_safe:
             s.topic_originality = min(s.topic_originality, 30)
         s.retention_pacing = s.twist_payoff

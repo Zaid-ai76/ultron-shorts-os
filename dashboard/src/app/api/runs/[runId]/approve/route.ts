@@ -1,9 +1,10 @@
 import { execFile } from "child_process";
 import { promisify } from "util";
 import { NextResponse } from "next/server";
+import { isRequestAuthenticated, isVercelEnvironment } from "@/lib/auth";
 import {
-  checkDashboardAuth,
   dispatchGitHubWorkflow,
+  getMissingGitHubDispatchVars,
   isGitHubDispatchConfigured,
   isValidRunId,
   REPO_ROOT,
@@ -15,11 +16,9 @@ export async function POST(
   req: Request,
   context: { params: Promise<{ runId: string }> }
 ) {
-  if (!checkDashboardAuth(req)) {
-    return NextResponse.json(
-      { error: "Unauthorized. Provide valid x-dashboard-token header." },
-      { status: 401 }
-    );
+  const auth = await isRequestAuthenticated(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error }, { status: auth.status });
   }
 
   const { runId } = await context.params;
@@ -41,7 +40,18 @@ export async function POST(
     );
   }
 
-  // Local fallback: run Python CLI directly
+  if (isVercelEnvironment()) {
+    const missing = getMissingGitHubDispatchVars();
+    return NextResponse.json(
+      {
+        ok: false,
+        error: `GitHub Actions dispatch is not configured on Vercel. Missing env var(s): ${missing.join(", ")}.`,
+      },
+      { status: 503 }
+    );
+  }
+
+  // Local fallback (non-Vercel only): run Python CLI directly
   try {
     const { stdout, stderr } = await execFileAsync(
       "python",
