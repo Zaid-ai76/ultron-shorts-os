@@ -180,7 +180,50 @@ def call_with_retry(
 
 
 def gemini_generate_content(prompt: str, model: str | None = None) -> str:
-    """Call Gemini generate_content with bounded 3-attempt retry/backoff on 429/503 errors."""
+    """Call Gemini generate_content with bounded 3-attempt retry/backoff on 429/503 errors.
+    Supports optional FREELLMAPI_BASE_URL and FREELLMAPI_API_KEY override routing to OpenAI-compatible endpoints.
+    """
+    base_url = os.getenv("FREELLMAPI_BASE_URL", "").strip().rstrip("/")
+    api_key = os.getenv("FREELLMAPI_API_KEY", "").strip()
+
+    if base_url and api_key:
+        import urllib.request
+        import json as json_mod
+
+        target_model = model or os.getenv("FREELLMAPI_MODEL", "").strip() or os.getenv("GEMINI_MODEL", "").strip() or "auto"
+        endpoint = f"{base_url}/chat/completions"
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        }
+        payload = {
+            "model": target_model,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        data = json_mod.dumps(payload).encode("utf-8")
+
+        def _call_freellm() -> str:
+            req = urllib.request.Request(endpoint, data=data, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                resp_data = json_mod.loads(resp.read().decode("utf-8"))
+            # Parse OpenAI-compatible response format
+            choices = resp_data.get("choices", [])
+            if not choices:
+                raise RuntimeError(f"FreeLLMAPI endpoint '{endpoint}' returned no choices.")
+            message = choices[0].get("message", {})
+            raw_text = message.get("content", "") or ""
+            if not raw_text.strip():
+                raise RuntimeError(f"FreeLLMAPI model '{target_model}' returned an empty response.")
+            return raw_text
+
+        return call_with_retry(
+            _call_freellm,
+            label=f"freellmapi:{target_model}",
+            max_attempts=3,
+            base_delay=2.0,
+            retryable=is_retryable_gemini_error,
+        )
+
     client = get_gemini_client()
     target_model = model or get_gemini_model()
 
