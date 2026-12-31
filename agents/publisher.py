@@ -18,6 +18,8 @@ from agents.config import (
 )
 from agents.supabase_sync import hydrate_run_from_supabase
 from agents.telemetry import emit_event
+from agents.storage import write_json
+from agents.coordination import run_studio_task
 
 DEFAULT_SEO_TAGS = [
     "Shorts", "HindiStories", "StoryTime", "ClipsOfStory", "HinglishStory",
@@ -149,7 +151,7 @@ def _persist_seo_to_decision(run_dir: Path, resolved: dict[str, Any]) -> None:
     decision["seo_title"] = resolved["title"]
     decision["seo_tags"] = resolved["tags"]
     decision["pinned_comment"] = resolved["pinned_comment"]
-    decision_path.write_text(json.dumps(decision, indent=2), encoding="utf-8")
+    write_json(decision_path, decision)
 
 
 def publish_run(
@@ -232,7 +234,7 @@ def publish_run(
         existing_result["privacy_status"] = "public"
         existing_result["published_live_at"] = utc_now_iso()
         existing_result["pinned_comment"] = resolved["pinned_comment"]
-        result_path.write_text(json.dumps(existing_result, indent=2), encoding="utf-8")
+        write_json(result_path, existing_result)
         _persist_seo_to_decision(target_dir, resolved)
 
         meta_path = target_dir / "run_meta.json"
@@ -241,7 +243,7 @@ def publish_run(
             meta["status"] = "published_public"
             meta["youtube_video_id"] = video_id
             meta["privacy_status"] = "public"
-            meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+            write_json(meta_path, meta)
 
         print(f"[publisher] Live! https://youtube.com/shorts/{video_id}")
         emit_event("publisher", "completed", f"Promoted {video_id} to public", run_id=run_id)
@@ -294,7 +296,7 @@ def publish_run(
         "uploaded_at": utc_now_iso(),
         "published_live_at": utc_now_iso() if effective_privacy == "public" else None,
     }
-    result_path.write_text(json.dumps(publish_result, indent=2), encoding="utf-8")
+    write_json(result_path, publish_result)
     _persist_seo_to_decision(target_dir, resolved)
 
     meta_path = target_dir / "run_meta.json"
@@ -303,7 +305,7 @@ def publish_run(
         meta["status"] = f"published_{effective_privacy}"
         meta["youtube_video_id"] = video_id
         meta["privacy_status"] = effective_privacy
-        meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        write_json(meta_path, meta)
 
     print(f"[publisher] Uploaded ({effective_privacy}): {publish_result['shorts_url']}")
     print(f"[publisher] Suggested pinned comment: {publish_result['pinned_comment']}")
@@ -318,4 +320,4 @@ if __name__ == "__main__":
     parser.add_argument("--run-id", type=str, default=None)
     parser.add_argument("--publish-live", action="store_true")
     args = parser.parse_args()
-    publish_run(run_dir=args.run_id, publish_live=args.publish_live)
+    run_studio_task(OUTPUT_DIR, publish_run, run_dir=args.run_id, publish_live=args.publish_live)

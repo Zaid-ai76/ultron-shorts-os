@@ -10,10 +10,14 @@
 
 from __future__ import annotations
 
+from agents.storage import write_json
+from agents.coordination import run_studio_task
+
 import json
 import os
 import random
 import re
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -336,6 +340,89 @@ def get_chai_pillar_cast() -> list[dict[str, Any]]:
     ]
 
 
+def _has_llm_enabled() -> bool:
+    """Return True if GEMINI_API_KEY or FREELLMAPI_API_KEY + FREELLMAPI_BASE_URL are set."""
+    if os.getenv("GEMINI_API_KEY", "").strip():
+        return True
+    if os.getenv("FREELLMAPI_API_KEY", "").strip() and os.getenv("FREELLMAPI_BASE_URL", "").strip():
+        return True
+    return False
+
+
+def _compact_memory_recap(active_arc: dict[str, Any] | None) -> str:
+    """Return a compact bullet summary of past episodes, open loops, and character states, capped in length."""
+    if not active_arc:
+        return "No prior arc context (Brand new 10-part saga launching)."
+
+    title = str(active_arc.get("title") or "Untitled Saga")
+    premise = str(active_arc.get("premise") or "")
+    ep_num = int(active_arc.get("episode_number", 0))
+    total_ep = int(active_arc.get("total_episodes", TOTAL_ARC_EPISODES))
+    open_loops = [str(x).strip() for x in (active_arc.get("open_loops") or []) if str(x).strip()][:3]
+    recap = str(active_arc.get("recap_summary") or premise).strip()
+    cast_states: list[str] = []
+    for character in active_arc.get("characters") or []:
+        if not isinstance(character, dict) or not character.get("name"):
+            continue
+        name = str(character["name"]).strip()
+        state_keys = ("state", "status", "mood", "goal", "location")
+        state = next(
+            (str(character[key]).strip() for key in state_keys if character.get(key) and str(character[key]).strip()),
+            str(character.get("personality") or "").strip(),
+        )
+        cast_states.append(f"{name}={state}" if state else name)
+
+    lines = [
+        f"- Saga: {title} (Ep {ep_num}/{total_ep})",
+        f"- Premise: {premise[:120]}",
+        f"- Last Recap: {recap[:160]}",
+        f"- Open Loops: {'; '.join(open_loops) if open_loops else 'None'}",
+        f"- Characters: {', '.join(cast_states[:5]) if cast_states else 'Standard'}",
+    ]
+    summary = "\n".join(lines)
+    if len(summary) > 600:
+        summary = summary[:597] + "..."
+    return summary
+
+
+def _writer_critic_refinement(initial_prompt: str, model: str, critic_timeout_seconds: int = 20) -> str:
+    """Run a Writer -> Critic pass, falling back quickly to the writer draft."""
+    try:
+        writer_prompt = initial_prompt + "\n\n[INSTRUCTION]: Produce a first creative draft."
+        draft_raw = gemini_generate_content(writer_prompt, model=model)
+        if not draft_raw or not draft_raw.strip():
+            return gemini_generate_content(initial_prompt, model=model)
+
+        critic_prompt = f"""You are a strict Executive Producer & Creative Critic. Review the draft JSON below against family-safe Indian YouTube Shorts standards (engaging, fast-paced, high retention past 90s, clean formatting).
+If any improvements are needed in engagement, hooks, or clarity, refine it. Return ONLY valid JSON matching the exact requested schema.
+
+DRAFT TO CRITIQUE AND REFINE:
+{draft_raw}"""
+        executor = ThreadPoolExecutor(max_workers=1)
+        try:
+            future = executor.submit(gemini_generate_content, critic_prompt, model=model)
+            refined_raw = future.result(timeout=critic_timeout_seconds)
+        except FuturesTimeoutError:
+            print("[brain] Writer-Critic second pass timed out -> using writer draft.")
+            return draft_raw
+        except Exception as exc:
+            print(f"[brain] Writer-Critic second pass fallback ({exc}) -> using writer draft.")
+            return draft_raw
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+        if refined_raw and refined_raw.strip():
+            try:
+                json.loads(strip_json_fences(refined_raw))
+                return refined_raw
+            except Exception as exc:
+                print(f"[brain] Writer-Critic output invalid ({exc}) -> using writer draft.")
+        return draft_raw
+    except Exception as exc:
+        print(f"[brain] Writer pass fallback ({exc})")
+        return gemini_generate_content(initial_prompt, model=model)
+
+
 def build_dynamic_cast(
     pillar: str,
     arc_title: str,
@@ -346,7 +433,7 @@ def build_dynamic_cast(
     if pillar == "raju_chai_corner":
         return get_chai_pillar_cast()
 
-    if use_gemini and os.getenv("GEMINI_API_KEY", "").strip():
+    if use_gemini and _has_llm_enabled():
         prompt = f"""Create a BRAND-NEW diverse cast of 4 original cartoon characters (range 3-6) for a family-safe 10-part Indian story saga.
 Pillar: `{pillar}`
 Series Title: "{arc_title}"
@@ -429,7 +516,7 @@ def _maybe_expand_arc_cast(
     existing_ids = {str(c.get("id", "")).lower() for c in existing if isinstance(c, dict)}
     guest: dict[str, Any] | None = None
 
-    if use_gemini and os.getenv("GEMINI_API_KEY", "").strip():
+    if use_gemini and _has_llm_enabled():
         prompt = f"""Introduce 1 brand-new guest/twist cartoon character for Episode {next_ep} of "{active_arc.get('title')}" ({pillar}).
 Existing cast names (do NOT repeat, and NEVER use Raju, Vikram, or Seth): {sorted(existing_names)}.
 Allowed `hair_style`: {', '.join(ALLOWED_HAIR_STYLES)}
@@ -688,7 +775,7 @@ def load_lessons_learned() -> dict[str, Any]:
 def save_lessons_learned(data: dict[str, Any]) -> dict[str, Any]:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     data["updated_at"] = utc_now_iso()
-    LESSONS_LEARNED_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    write_json(LESSONS_LEARNED_PATH, data)
     return data
 
 
@@ -816,12 +903,11 @@ def _stage1_generate_sparks(
     analytics_hint: str,
     recent_topics: list[str],
 ) -> list[str]:
-    if not os.getenv("GEMINI_API_KEY", "").strip():
+    if not _has_llm_enabled():
         return _stage1_mine_seeds_offline(chosen_pillar, trends)
 
     arc_context = (
-        f"ACTIVE SAGA: '{active_arc['title']}' (Ep {active_arc['episode_number']}/{active_arc['total_episodes']}). "
-        f"Open loops: {active_arc.get('open_loops', [])}. Recap: {active_arc.get('recap_summary', '')}"
+        f"MEMORY RECAP:\n{_compact_memory_recap(active_arc)}"
         if active_arc
         else f"NO active saga - starting a brand-new 10-part saga in pillar `{chosen_pillar}`."
     )
@@ -1007,13 +1093,13 @@ def select_brief(
 
     emit_event("brain", "started", f"Stage 1 Spark -> [{chosen_pillar}] Part {next_ep}/{TOTAL_ARC_EPISODES}", run_id=run_id)
 
-    has_gemini = bool(os.getenv("GEMINI_API_KEY", "").strip())
-    if has_gemini:
+    has_llm = _has_llm_enabled()
+    if has_llm:
         sparks = _stage1_generate_sparks(cfg, chosen_pillar, active_arc, trends, lessons, analytics_hint, recent_topics)
     else:
         sparks = _stage1_mine_seeds_offline(chosen_pillar, trends)
 
-    if not has_gemini:
+    if not has_llm:
         brief = _fallback_brief(
             topic, active_arc, next_ep, chosen_pillar, recent_topics, blocked_pillars, sparks, cfg, lessons, arcs_data
         )
@@ -1046,9 +1132,12 @@ def select_brief(
         )
 
     topic_rule = f'Respect explicit topic premise: "{topic.strip()}".' if (topic and topic.strip()) else "Use the best Stage-1 spark."
+    memory_recap = _compact_memory_recap(active_arc)
 
     prompt = f"""STAGE 2 - TASTE FILTER & ARC DECISION for "{cfg.channel_name}" ({cfg.channel_handle}).
 AUDIENCE: `{cfg.audience_profile}` (clear simple Hindi/Hinglish/English, ZERO profanity/dark/mature themes).
+MEMORY RECAP:
+{memory_recap}
 Stage 1 Sparks: {json.dumps(sparks)}
 {arc_instruction}
 {topic_rule}
@@ -1079,7 +1168,7 @@ Return ONLY valid JSON:
 }}"""
 
     try:
-        raw = gemini_generate_content(prompt, model=get_gemini_model())
+        raw = _writer_critic_refinement(prompt, model=get_gemini_model())
         parsed = json.loads(strip_json_fences(raw))
         arc_id = active_arc["arc_id"] if active_arc else _generate_arc_id()
         arc_title = (active_arc["title"] if active_arc else str(parsed.get("arc_title") or parsed.get("topic") or "New Saga")).strip()
@@ -1177,4 +1266,4 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run v5.0 two-stage Brain & Dynamic Cast generator.")
     parser.add_argument("--topic", type=str, default=None)
     args = parser.parse_args()
-    print(select_brief(topic=args.topic).model_dump_json(indent=2))
+    print(run_studio_task(OUTPUT_DIR, select_brief, topic=args.topic).model_dump_json(indent=2))

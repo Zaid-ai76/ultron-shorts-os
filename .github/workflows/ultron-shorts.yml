@@ -28,6 +28,11 @@ on:
 permissions:
   contents: read
 
+# All modes share studio state. Never cancel an active render or upload.
+concurrency:
+  group: ultron-shorts-studio
+  cancel-in-progress: false
+
 jobs:
   ultron-shorts:
     runs-on: ubuntu-latest

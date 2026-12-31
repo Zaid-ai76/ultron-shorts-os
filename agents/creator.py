@@ -49,12 +49,11 @@ from agents.config import (
     utc_now_iso,
 )
 from agents.telemetry import emit_event
+from agents.storage import write_json
+from agents.coordination import run_studio_task
 
 ANIM_FPS = 12
 OUT_FPS = 24
-MIN_SHORT_DURATION_SEC = 85.0
-TARGET_SHORT_DURATION_SEC = 92.0
-MAX_SHORT_DURATION_SEC = 105.0
 
 TAKE_STYLES = [
     (
@@ -222,8 +221,9 @@ def _pick_story_package(
 
     directives = (brief or {}).get("take_directives") or {}
     lessons_applied = (brief or {}).get("lessons_applied") or []
-    target_scenes = int((brief or {}).get("target_scene_count") or 12)
-    target_words = int((brief or {}).get("target_word_count") or 265)
+    target_seconds = min(cfg.max_duration_sec, cfg.min_duration_sec + 2)
+    target_scenes = max(4, min(20, round(target_seconds / 8)))
+    target_words = round(target_seconds * 2.7)
     style_lines = "\n".join(
         f"- Take {idx + 1} (`{sid}`): {desc}"
         + (f" Brain direction: {directives[sid]}" if sid in directives else "")
@@ -275,8 +275,8 @@ CAST CHARACTERS (use ONLY these `character_id` values):
 {lessons_block}
 
 STRICT LENGTH & STRUCTURE:
-- Target duration: **95-125 seconds** (strictly >= 90s, <= 180s).
-- Write **10 to 14 scenes** (aim for {target_scenes}) and **230-300 spoken words** (aim for ~{target_words}) per take.
+- Target duration: approximately {target_seconds} seconds (strictly >= {cfg.min_duration_sec}s, <= {cfg.max_duration_sec}s).
+- Aim for {target_scenes} scenes and approximately {target_words} spoken words per take.
 - Keep `voiceover` strictly in clean Latin-script Hinglish/English (no Devanagari, no emojis, no markdown, no stage directions).
 - Allowed expressions: `happy`, `surprised`, `angry`, `thinking`, `smug`, `sad`.
 - Allowed `camera_motion`: `zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `punch_zoom`.
@@ -323,12 +323,16 @@ Return ONLY valid JSON:
         raise RuntimeError(f"Failed to parse Gemini story JSON: {exc}\nRaw:\n{raw_text[:800]}") from exc
 
     pkg.takes = pkg.takes[: cfg.takes_per_short]
+    if len(pkg.takes) != cfg.takes_per_short:
+        raise ValueError(f"Expected {cfg.takes_per_short} takes, received {len(pkg.takes)}.")
     char_map = {c["id"]: c for c in cast_characters}
     char_ids = list(char_map.keys())
     motions = ["zoom_in", "pan_right", "zoom_out", "pan_left"]
-    for take in pkg.takes:
+    for take_index, take in enumerate(pkg.takes, start=1):
+        take.take_number = take_index
         if len(take.scenes) < 4:
-            words = take.narration.split()
+            spoken = " ".join(s.voiceover.strip() for s in take.scenes if s.voiceover.strip())
+            words = (spoken or take.narration).split()
             parts = min(12, max(10, len(words) // 22))
             chunk_len = max(1, math.ceil(len(words) / parts))
             rebuilt: list[SceneBeat] = []
@@ -360,8 +364,9 @@ Return ONLY valid JSON:
                     s.is_guest_entrance = True
             take.scenes[-1].is_punchline = True
             take.scenes[-1].camera_motion = "punch_zoom"
-            if not take.narration.strip():
-                take.narration = " ".join(s.voiceover.strip() for s in take.scenes)
+        if not take.scenes or not any(s.voiceover.strip() for s in take.scenes):
+            raise ValueError(f"Take {take_index} has no spoken scenes.")
+        take.narration = " ".join(s.voiceover.strip() for s in take.scenes if s.voiceover.strip())
     return pkg
 
 
@@ -1341,17 +1346,14 @@ def create_shorts_run(
         audio_total = sum(float(r["duration_sec"]) for r in vo_results)
 
         # v6.0 90s target window: pad scene durations (matching per-scene silence WAVs added below!)
-        if audio_total < MIN_SHORT_DURATION_SEC:
-            print(f"[creator] Diagnostic: audio is {audio_total:.1f}s (< 85s floor); padding each scene evenly with aligned silence to {TARGET_SHORT_DURATION_SEC:.0f}s.")
-            pad_extra = (TARGET_SHORT_DURATION_SEC - audio_total) / max(1, len(vo_results))
+        if audio_total < cfg.min_duration_sec:
+            target_total_duration = min(cfg.max_duration_sec, cfg.min_duration_sec + 2)
+            print(f"[creator] Padding {audio_total:.1f}s of audio to {target_total_duration:.0f}s.")
+            pad_extra = (target_total_duration - audio_total) / max(1, len(vo_results))
             for r in vo_results:
                 r["duration_sec"] = round(float(r["duration_sec"]) + pad_extra, 3)
-            target_total_duration = TARGET_SHORT_DURATION_SEC
-        elif audio_total > MAX_SHORT_DURATION_SEC:
-            print(f"[creator] Diagnostic: audio is {audio_total:.1f}s (> 105s target); capping at {min(MAX_SHORT_DURATION_SEC, float(cfg.max_duration_sec)):.1f}s.")
-            target_total_duration = min(MAX_SHORT_DURATION_SEC, float(cfg.max_duration_sec))
-        else:
-            target_total_duration = audio_total
+        elif audio_total > cfg.max_duration_sec:
+            raise ValueError(f"Narration is {audio_total:.1f}s, exceeding configured maximum {cfg.max_duration_sec}s. Shorten the script before rendering.")
 
         print(f"[creator] Parallel rawvideo render ({max_workers} workers) for take_{take_num}.mp4...")
         default_char = cast_characters[0]
@@ -1398,7 +1400,7 @@ def create_shorts_run(
             ordered_wavs.append(pad_wav)
             rendered_total_dur += sc_dur
 
-        total_duration = min(target_total_duration, rendered_total_dur) if audio_total > MAX_SHORT_DURATION_SEC else rendered_total_dur
+        total_duration = rendered_total_dur
         out_mp4 = run_dir / f"take_{take_num}.mp4"
         _assemble_take_mp4(ffmpeg_path, run_dir, ordered_mp4s, ordered_wavs, out_mp4, total_duration, take_num)
 
@@ -1459,7 +1461,7 @@ def create_shorts_run(
         "status": "generated",
         "takes": takes_meta,
     }
-    (run_dir / "run_meta.json").write_text(json.dumps(run_meta, indent=2), encoding="utf-8")
+    write_json(run_dir / "run_meta.json", run_meta)
     emit_event("creator", "completed", f"v5.0 rendered {len(takes_meta)} takes in {elapsed}s", run_id=actual_run_id)
     print(f"[creator] Done! Rendered {len(takes_meta)} v5.0 animated movie takes in {elapsed}s -> {run_dir}")
     return run_meta
@@ -1472,4 +1474,4 @@ if __name__ == "__main__":
     parser.add_argument("--topic", type=str, default=None)
     parser.add_argument("--run-id", type=str, default=None)
     args = parser.parse_args()
-    create_shorts_run(topic=args.topic, run_id=args.run_id)
+    run_studio_task(OUTPUT_DIR, create_shorts_run, topic=args.topic, run_id=args.run_id)

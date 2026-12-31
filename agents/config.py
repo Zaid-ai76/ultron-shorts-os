@@ -11,7 +11,9 @@ from pathlib import Path
 from typing import Any, Callable, TypeVar
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+from agents.storage import JSON_LOCK, write_json
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT_DIR / "channel_config.json"
@@ -75,7 +77,7 @@ class ChannelConfig(BaseModel):
     niche: str = "storytelling_and_clips"
     audience_profile: str = "universal_all_ages_family_safe"
     content_pillars: list[ContentPillar] = Field(default_factory=list)
-    takes_per_short: int = Field(default=3, ge=1, le=5)
+    takes_per_short: int = Field(default=3, ge=1, le=3)
     auto_publish: bool = False
     default_privacy: str = "private"
     aspect_ratio: str = "1080x1920"
@@ -85,11 +87,20 @@ class ChannelConfig(BaseModel):
     allow_calls: bool = False
     allow_calendar: bool = False
 
+    @model_validator(mode="after")
+    def validate_duration_window(self) -> ChannelConfig:
+        if self.min_duration_sec > self.max_duration_sec:
+            raise ValueError("min_duration_sec must not exceed max_duration_sec")
+        return self
+
     def parse_resolution(self) -> tuple[int, int]:
         parts = self.aspect_ratio.lower().split("x")
         if len(parts) != 2:
             raise ValueError(f"Invalid aspect_ratio '{self.aspect_ratio}'. Expected WxH (e.g., 1080x1920).")
         return int(parts[0]), int(parts[1])
+
+    def duration_in_window(self, seconds: float) -> bool:
+        return self.min_duration_sec <= seconds <= self.max_duration_sec
 
 
 def load_channel_config(path: Path = CONFIG_PATH) -> ChannelConfig:
@@ -291,7 +302,7 @@ def save_story_arcs(data: dict[str, Any], path: Path = STORY_ARCS_PATH) -> dict[
     """Persist output/story_arcs.json cleanly."""
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     data["updated_at"] = utc_now_iso()
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    write_json(path, data)
     return data
 
 
@@ -310,7 +321,7 @@ def save_series_bible(data: dict[str, Any], path: Path = SERIES_BIBLE_PATH) -> d
     """Persist locked output/series_bible.json cleanly."""
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     data["updated_at"] = utc_now_iso()
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    write_json(path, data)
     return data
 
 
@@ -392,6 +403,11 @@ def record_quota_usage(
     run_id: str | None = None,
 ) -> dict[str, Any]:
     """Append an API usage event to output/quota_log.json."""
+    with JSON_LOCK:
+        return _record_quota_usage(action, units, uploads, run_id)
+
+
+def _record_quota_usage(action: str, units: int, uploads: int, run_id: str | None) -> dict[str, Any]:
     log = load_quota_log()
     day = today_utc()
     days = log.setdefault("days", {})
@@ -412,7 +428,7 @@ def record_quota_usage(
     )
     log["daily_limit"] = DAILY_YOUTUBE_QUOTA_LIMIT
     log["updated_at"] = utc_now_iso()
-    QUOTA_LOG_PATH.write_text(json.dumps(log, indent=2), encoding="utf-8")
+    write_json(QUOTA_LOG_PATH, log)
     return log
 
 

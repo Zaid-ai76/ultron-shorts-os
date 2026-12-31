@@ -6,7 +6,9 @@ import { getSupabaseServerClient } from "@/lib/supabase";
 
 export type { ChannelConfig };
 
-export const REPO_ROOT = path.resolve(process.cwd(), "..");
+export const REPO_ROOT = process.env.ULTRON_REPO_ROOT?.trim()
+  ? path.resolve(process.env.ULTRON_REPO_ROOT.trim())
+  : path.resolve(process.cwd(), "..");
 export const OUTPUT_DIR = path.join(REPO_ROOT, "output");
 export const CONFIG_PATH = path.join(REPO_ROOT, "channel_config.json");
 export const QUOTA_LOG_PATH = path.join(OUTPUT_DIR, "quota_log.json");

@@ -21,16 +21,30 @@ from agents.config import (
     utc_now_iso,
 )
 from agents.telemetry import emit_event
+from agents.storage import write_json
+from agents.coordination import run_studio_task
 
 
 def _draft_replies_with_gemini(
     cfg: ChannelConfig,
     comments: list[dict[str, Any]],
 ) -> dict[str, str]:
+    """Draft in bounded batches so comments beyond the first 15 are included."""
+    drafts: dict[str, str] = {}
+    for start in range(0, len(comments), 15):
+        drafts.update(_draft_reply_batch(cfg, comments[start:start + 15]))
+    return drafts
+
+
+def _draft_reply_batch(
+    cfg: ChannelConfig,
+    comments: list[dict[str, Any]],
+) -> dict[str, str]:
     """Generate concise, human-friendly reply drafts for manual approval (never auto-posted)."""
     if not comments:
         return {}
-    if not os.getenv("GEMINI_API_KEY", "").strip():
+    alternate_configured = bool(os.getenv("FREELLMAPI_BASE_URL", "").strip() and os.getenv("FREELLMAPI_API_KEY", "").strip())
+    if not os.getenv("GEMINI_API_KEY", "").strip() and not alternate_configured:
         return {
             c["comment_id"]: "Thanks for watching! More stories coming soon."
             for c in comments
@@ -216,16 +230,14 @@ def collect_analytics_snapshot(
     }
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    ANALYTICS_SNAPSHOT_PATH.write_text(json.dumps(snapshot, indent=2), encoding="utf-8")
+    write_json(ANALYTICS_SNAPSHOT_PATH, snapshot)
     _sync_viewer_performance_to_lessons(snapshot)
 
     if run_dir:
         p = Path(run_dir)
         target_dir = p if p.is_absolute() or p.exists() else (OUTPUT_DIR / run_dir)
         if target_dir.exists():
-            (target_dir / "analytics_snapshot.json").write_text(
-                json.dumps(snapshot, indent=2), encoding="utf-8"
-            )
+            write_json(target_dir / "analytics_snapshot.json", snapshot)
 
     print(
         f"[analyst] Saved analytics snapshot: {len(recent_videos)} videos, "
@@ -242,7 +254,8 @@ if __name__ == "__main__":
     parser.add_argument("--max-videos", type=int, default=10)
     parser.add_argument("--max-comments", type=int, default=20)
     args = parser.parse_args()
-    collect_analytics_snapshot(
+    run_studio_task(
+        OUTPUT_DIR, collect_analytics_snapshot,
         max_videos=args.max_videos,
         max_comments=args.max_comments,
         run_dir=args.run_id,

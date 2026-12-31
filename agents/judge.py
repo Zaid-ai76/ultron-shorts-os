@@ -25,6 +25,7 @@ from agents.config import (
     gemini_generate_content,
     get_gemini_model,
     get_latest_run_dir,
+    load_channel_config,
     is_forbidden_motif,
     load_series_bible,
     load_story_arcs,
@@ -34,6 +35,8 @@ from agents.config import (
 )
 from agents.creator import probe_media_duration
 from agents.telemetry import emit_event
+from agents.storage import write_json
+from agents.coordination import run_studio_task
 
 CARTOON_WEIGHTS = {
     "hook": 0.25,
@@ -91,6 +94,13 @@ class JudgeDecision(BaseModel):
     updated_recap_summary: str = ""
     new_open_loop: str = ""
     scores: list[TakeScore]
+
+
+def _winner_recap(take: dict[str, Any], topic: str | None) -> str:
+    payoff = str(take.get("twist_payoff") or "").strip()
+    if payoff:
+        return f"{take.get('title') or topic}: {payoff}"[:320]
+    return str(take.get("narration") or "")[-320:]
 
 
 def _weighted_total(score: TakeScore, novelty_penalty: float = 0.0) -> float:
@@ -262,12 +272,13 @@ def judge_run(run_dir: Path | str | None = None) -> dict[str, Any]:
 
     verified_takes: list[dict[str, Any]] = []
     local_checks: dict[str, dict[str, Any]] = {}
+    cfg = load_channel_config()
     for take in takes:
         take_file = target_dir / take["file"]
         if not take_file.exists() or take_file.stat().st_size == 0:
             raise FileNotFoundError(f"Expected take video missing or empty: {take_file}")
         actual_duration = round(probe_media_duration(take_file) or float(take.get("duration_sec", 0.0)), 2)
-        duration_ok = 85.0 <= actual_duration <= 105.0
+        duration_ok = cfg.duration_in_window(actual_duration)
         local_safe, safety_note = _check_local_safety(str(take.get("narration", "")), str(meta.get("topic", "")))
         local_checks[take["file"]] = {
             "duration_sec": actual_duration,
@@ -360,12 +371,16 @@ Return ONLY valid JSON:
     is_continuing_saga = bool(meta.get("arc_id") and int(meta.get("episode_number") or 1) > 1)
 
     valid_files = {t["file"] for t in verified_takes}
+    scored_files = [s.take_file for s in parsed.scores]
+    if len(scored_files) != len(set(scored_files)) or set(scored_files) != valid_files:
+        raise ValueError("Judge response must score each generated take exactly once.")
+    sb = load_series_bible()
     for s in parsed.scores:
         lc = local_checks.get(s.take_file, {})
         s.duration_sec = float(lc.get("duration_sec", 0.0))
         s.duration_ok = bool(lc.get("duration_ok", True))
         if not s.duration_ok:
-            print(f"[judge] WARNING: {s.take_file} duration {s.duration_sec}s is outside 85-105s v6.0 90s_window target!")
+            print(f"[judge] WARNING: {s.take_file} duration {s.duration_sec}s is outside {cfg.min_duration_sec}-{cfg.max_duration_sec}s.")
         if not lc.get("copyright_safe", True):
             s.copyright_safe = False
             s.safety_notes = str(lc.get("safety_notes", "Safety gate failed"))
@@ -386,7 +401,6 @@ Return ONLY valid JSON:
             s.safety_notes = f"{s.safety_notes}; low all_ages_appeal ({s.all_ages_appeal})"
 
         # v6.0 series consistency & character activity gates
-        sb = load_series_bible()
         if sb and meta.get("arc_id") and sb.get("arc_id") == meta.get("arc_id"):
             s.series_consistency = max(s.series_consistency, 92)
         if cur_pillar != "raju_chai_corner":
@@ -419,6 +433,8 @@ Return ONLY valid JSON:
         key=lambda s: s.total_score,
     )
     winner_file = best_score_entry.take_file
+    winning_take = next(t for t in takes if t["file"] == winner_file)
+    winner_recap = _winner_recap(winning_take, meta.get("topic"))
     best_take_path = target_dir / "best_take.mp4"
     shutil.copy2(target_dir / winner_file, best_take_path)
 
@@ -450,7 +466,7 @@ Return ONLY valid JSON:
         "reason": parsed.reason,
         "lesson_takeaway": parsed.lesson_takeaway,
         "spin_off_idea": parsed.spin_off_idea,
-        "updated_recap_summary": parsed.updated_recap_summary,
+        "updated_recap_summary": winner_recap,
         "new_open_loop": parsed.new_open_loop,
         "scores": [s.model_dump() for s in parsed.scores],
         "weights": CARTOON_WEIGHTS,
@@ -458,7 +474,7 @@ Return ONLY valid JSON:
         "judged_at": utc_now_iso(),
     }
 
-    (target_dir / "decision.json").write_text(json.dumps(decision, indent=2), encoding="utf-8")
+    write_json(target_dir / "decision.json", decision)
     _append_lesson(decision, meta)
     _advance_story_arc(decision, meta)
 
@@ -466,7 +482,7 @@ Return ONLY valid JSON:
     meta["winner"] = winner_file
     meta["best_take"] = best_take_path.name
     meta["judged_at"] = decision["judged_at"]
-    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    write_json(meta_path, meta)
 
     print(
         f"[judge] Winner: {winner_file} ({best_score_entry.total_score}/100 | "
@@ -487,4 +503,4 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Judge 3 Shorts takes with v2.2 saga/safety gates.")
     parser.add_argument("--run-id", type=str, default=None)
     args = parser.parse_args()
-    judge_run(run_dir=args.run_id)
+    run_studio_task(OUTPUT_DIR, judge_run, run_dir=args.run_id)

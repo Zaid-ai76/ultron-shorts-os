@@ -27,6 +27,8 @@ from agents.config import (
     utc_now_iso,
 )
 from agents.telemetry import emit_event
+from agents.storage import write_json
+from agents.coordination import run_studio_task
 
 USER_AGENT = "ultron-shorts-os/6.0 (CLIPS OF STORY; original storytelling research)"
 
@@ -327,7 +329,7 @@ def run_scout(cfg: ChannelConfig | None = None, run_id: str | None = None) -> di
     }
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    TRENDS_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    write_json(TRENDS_PATH, payload)
     _upsert_supabase_trends(candidates, cfg.channel_id)
 
     riding = sum(1 for c in candidates if c.get("trend_angle") == "riding_trend")
@@ -346,4 +348,4 @@ def run_scout(cfg: ChannelConfig | None = None, run_id: str | None = None) -> di
 
 
 if __name__ == "__main__":
-    run_scout()
+    run_studio_task(OUTPUT_DIR, run_scout)

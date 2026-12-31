@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +30,7 @@ from agents.config import (
     utc_now_iso,
 )
 from agents.telemetry import emit_event
+from agents.storage import write_json
 
 DEFAULT_BUCKET = os.getenv("SUPABASE_MEDIA_BUCKET", "ultron-media").strip() or "ultron-media"
 VIDEO_FILES = ("take_1.mp4", "take_2.mp4", "take_3.mp4", "best_take.mp4")
@@ -36,6 +39,34 @@ STUDIO_STATE_FILES: dict[str, Path] = {
     "series_bible": SERIES_BIBLE_PATH,
     "lessons_learned": LESSONS_LEARNED_PATH,
 }
+
+# Versions observed at the start of this process's run. Missing entries mean
+# the remote state could not be read, so writes must not proceed.
+_state_versions: dict[str, str | None] = {}
+_state_hashes: dict[str, str] = {}
+STATE_CONFLICT_FILE = OUTPUT_DIR / "studio_sync_conflict.json"
+
+
+def _state_hash(value: Any) -> str:
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _record_state_conflict(state_key: str) -> None:
+    write_json(STATE_CONFLICT_FILE, {
+        "key": state_key, "observed_updated_at": _state_versions.get(state_key),
+        "recorded_at": utc_now_iso(),
+    })
+
+
+def _local_sync_hashes(local_path: Path) -> dict[str, str]:
+    manifest = local_path.parent / "studio_sync_versions.json"
+    return json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else {}
+
+
+def _remember_state(state_key: str, local_path: Path, digest: str) -> None:
+    hashes = _local_sync_hashes(local_path)
+    hashes[state_key] = digest
+    write_json(local_path.parent / "studio_sync_versions.json", hashes)
 
 
 def _headers(service_key: str, content_type: str = "application/json", prefer: str | None = None) -> dict[str, str]:
@@ -236,7 +267,7 @@ def hydrate_run_from_supabase(run_id: str, download_video: bool = True) -> dict[
         data = row.get(json_field)
         fp = target_dir / filename
         if isinstance(data, dict) and not fp.exists():
-            fp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            write_json(fp, data)
 
     if download_video:
         best_path = target_dir / "best_take.mp4"
@@ -251,9 +282,9 @@ def hydrate_run_from_supabase(run_id: str, download_video: bool = True) -> dict[
 
 
 def push_studio_state(state_key: str, local_path: Path) -> bool:
-    """Upsert a local JSON state file into Supabase `studio_state`."""
+    """Write only if the remote version still matches the one read at startup."""
     cfg = get_supabase_config()
-    if not cfg or not local_path.exists():
+    if not cfg or not local_path.exists() or state_key not in _state_versions:
         return False
     try:
         value = json.loads(local_path.read_text(encoding="utf-8"))
@@ -261,31 +292,54 @@ def push_studio_state(state_key: str, local_path: Path) -> bool:
         print(f"[supabase] Warning: failed to read {local_path.name} for state sync ({exc})")
         return False
 
+    if _state_hashes.get(state_key) == _state_hash(value):
+        return True
     supabase_url, service_key = cfg
-    endpoint = f"{supabase_url}/rest/v1/studio_state?on_conflict=key"
+    endpoint = f"{supabase_url}/rest/v1/studio_state"
+    version = _state_versions[state_key]
+    next_time = datetime.now(timezone.utc)
+    if version is not None:
+        previous = datetime.fromisoformat(version.replace("Z", "+00:00"))
+        if previous.tzinfo is None:
+            previous = previous.replace(tzinfo=timezone.utc)
+        next_time = max(next_time, previous + timedelta(microseconds=1))
+    next_version = next_time.isoformat()
     payload = {
         "key": state_key,
         "value": value,
-        "updated_at": utc_now_iso(),
+        "updated_at": next_version,
     }
     try:
-        resp = requests.post(
-            endpoint,
-            headers=_headers(service_key, prefer="resolution=merge-duplicates,return=minimal"),
-            json=payload,
-            timeout=15,
-        )
+        headers = _headers(service_key, prefer="return=representation")
+        if version is None:
+            # A concurrent insert returns a conflict instead of overwriting it.
+            resp = requests.post(endpoint, headers=headers, json=payload, timeout=15)
+        else:
+            resp = requests.patch(endpoint, headers=headers, json=payload, timeout=15,
+                                  params={"key": f"eq.{state_key}", "updated_at": f"eq.{version}"})
         if not resp.ok:
-            print(f"[supabase] Warning: studio_state upsert '{state_key}' failed ({resp.status_code}): {resp.text[:200]}")
+            print(f"[supabase] Warning: studio_state write '{state_key}' failed ({resp.status_code}).")
+            _record_state_conflict(state_key)
             return False
+        rows = resp.json()
+        if not isinstance(rows, list) or len(rows) != 1:
+            print(f"[supabase] Conflict: '{state_key}' changed in another process; local state retained.")
+            _record_state_conflict(state_key)
+            return False
+        _state_versions[state_key] = rows[0]["updated_at"]
+        _state_hashes[state_key] = _state_hash(value)
+        _remember_state(state_key, local_path, _state_hashes[state_key])
         return True
     except Exception as exc:
+        _record_state_conflict(state_key)
         print(f"[supabase] Warning: studio_state upsert '{state_key}' unreachable ({exc})")
         return False
 
 
 def pull_studio_state(state_key: str, local_path: Path) -> bool:
     """Download a JSON state object from Supabase `studio_state` when missing or stale."""
+    _state_versions.pop(state_key, None)
+    _state_hashes.pop(state_key, None)
     cfg = get_supabase_config()
     if not cfg:
         return False
@@ -306,16 +360,44 @@ def pull_studio_state(state_key: str, local_path: Path) -> bool:
             print(f"[supabase] Warning: studio_state fetch '{state_key}' failed ({resp.status_code}): {resp.text[:200]}")
             return False
         rows = resp.json()
-        if not isinstance(rows, list) or not rows:
+        if not isinstance(rows, list):
+            return False
+        if not rows:
+            if state_key in _local_sync_hashes(local_path):
+                _record_state_conflict(state_key)
+                return False
+            _state_versions[state_key] = None
             return False
         value = rows[0].get("value")
-        if value is None:
+        updated_at = rows[0].get("updated_at")
+        if value is None or not isinstance(updated_at, str):
             return False
+        # Parse before accepting the version, including when no local file exists.
+        remote_time = datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
+        if remote_time.tzinfo is None:
+            remote_time = remote_time.replace(tzinfo=timezone.utc)
+        remote_hash = _state_hash(value)
+        if local_path.exists():
+            local_hash = _state_hash(json.loads(local_path.read_text(encoding="utf-8")))
+            previous_hash = _local_sync_hashes(local_path).get(state_key)
+            if local_hash != remote_hash and previous_hash not in (local_hash, remote_hash):
+                _record_state_conflict(state_key)
+                return False
+            _state_versions[state_key] = updated_at
+            _state_hashes[state_key] = remote_hash
+            if local_hash == remote_hash or previous_hash == remote_hash:
+                _remember_state(state_key, local_path, remote_hash)
+                return False
         local_path.parent.mkdir(parents=True, exist_ok=True)
-        local_path.write_text(json.dumps(value, indent=2), encoding="utf-8")
+        write_json(local_path, value)
+        _remember_state(state_key, local_path, remote_hash)
+        _state_versions[state_key] = updated_at
+        _state_hashes[state_key] = remote_hash
         print(f"[supabase] Pulled studio_state '{state_key}' -> {local_path.name}")
         return True
     except Exception as exc:
+        _state_versions.pop(state_key, None)
+        _state_hashes.pop(state_key, None)
         print(f"[supabase] Warning: studio_state fetch '{state_key}' unreachable ({exc})")
         return False
 
@@ -323,13 +405,19 @@ def pull_studio_state(state_key: str, local_path: Path) -> bool:
 def sync_studio_state_down() -> dict[str, bool]:
     """Restore story_arcs, series_bible, and lessons_learned from Supabase on ephemeral runners."""
     results: dict[str, bool] = {}
+    _state_versions.clear()
+    _state_hashes.clear()
+    if STATE_CONFLICT_FILE.exists():
+        raise RuntimeError(f"Unresolved studio sync conflict. Review local and cloud state before removing {STATE_CONFLICT_FILE.name}.")
     if not get_supabase_config():
         return results
     for key, fp in STUDIO_STATE_FILES.items():
-        if not fp.exists():
-            results[key] = pull_studio_state(key, fp)
-        else:
-            results[key] = False
+        results[key] = pull_studio_state(key, fp)
+        if STATE_CONFLICT_FILE.exists():
+            raise RuntimeError(f"Unresolved studio sync conflict. Review local and cloud state before removing {STATE_CONFLICT_FILE.name}.")
+    missing = set(STUDIO_STATE_FILES) - set(_state_versions)
+    if missing:
+        raise RuntimeError(f"Cannot read shared studio state: {', '.join(sorted(missing))}. No run was started.")
     return results
 
 
@@ -341,6 +429,8 @@ def sync_studio_state_up() -> dict[str, bool]:
     for key, fp in STUDIO_STATE_FILES.items():
         if fp.exists():
             results[key] = push_studio_state(key, fp)
+            if not results[key]:
+                break
     return results
 
 

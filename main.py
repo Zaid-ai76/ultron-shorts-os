@@ -7,7 +7,8 @@ import sys
 
 from agents.analyst_community import collect_analytics_snapshot
 from agents.brain import select_brief
-from agents.config import load_channel_config
+from agents.config import OUTPUT_DIR, get_supabase_config, load_channel_config
+from agents.coordination import run_studio_task
 from agents.creator import create_shorts_run
 from agents.judge import judge_run
 from agents.publisher import publish_run
@@ -19,6 +20,19 @@ from agents.supabase_sync import (
     sync_studio_state_up,
 )
 from agents.telemetry import emit_event
+
+
+def report_sync_result(name: str, result: bool | dict[str, bool], run_id: str | None = None) -> None:
+    """Keep optional cloud sync failures visible in the studio log."""
+    if not get_supabase_config():
+        return
+    failed = [key for key, ok in result.items() if not ok] if isinstance(result, dict) else ([] if result else [name])
+    if failed:
+        message = f"{name} sync failed: {', '.join(failed)}"
+        print(f"[WARNING] {message}")
+        emit_event("supabase", "warning", message, run_id=run_id)
+        if name == "studio state":
+            raise RuntimeError("Studio state was not saved to the cloud. Keep the local run files and review the sync warning before retrying.")
 
 
 def main() -> int:
@@ -67,9 +81,9 @@ def main() -> int:
                 brief=brief.model_dump(),
             )
             decision = judge_run(run_dir=run_meta["run_id"])
-            sync_run_to_supabase(run_meta["run_id"], upload_media=True)
-            sync_studio_state_up()
-            sync_quota_snapshot()
+            report_sync_result("run", sync_run_to_supabase(run_meta["run_id"], upload_media=True), run_meta["run_id"])
+            report_sync_result("studio state", sync_studio_state_up(), run_meta["run_id"])
+            report_sync_result("quota", sync_quota_snapshot(), run_meta["run_id"])
             print(
                 f"\n[DONE] Dry run complete: {run_meta['run_id']} | "
                 f"Winner: {decision['winner']} ({decision['winner_score']}/100)"
@@ -88,9 +102,9 @@ def main() -> int:
             )
             decision = judge_run(run_dir=run_meta["run_id"])
             result = publish_run(run_dir=run_meta["run_id"], publish_live=False, cfg=cfg)
-            sync_run_to_supabase(run_meta["run_id"], upload_media=True)
-            sync_studio_state_up()
-            sync_quota_snapshot()
+            report_sync_result("run", sync_run_to_supabase(run_meta["run_id"], upload_media=True), run_meta["run_id"])
+            report_sync_result("studio state", sync_studio_state_up(), run_meta["run_id"])
+            report_sync_result("quota", sync_quota_snapshot(), run_meta["run_id"])
             print(
                 f"\n[DONE] Run complete: {run_meta['run_id']} | "
                 f"Winner: {decision['winner']} | "
@@ -100,8 +114,8 @@ def main() -> int:
 
         if args.publish_live:
             result = publish_run(run_dir=args.run_id, publish_live=True, cfg=cfg)
-            sync_run_to_supabase(result["run_id"], upload_media=False)
-            sync_quota_snapshot()
+            report_sync_result("run", sync_run_to_supabase(result["run_id"], upload_media=False), result["run_id"])
+            report_sync_result("quota", sync_quota_snapshot(), result["run_id"])
             print(
                 f"\n[DONE] Published live: {result['run_id']} -> {result['shorts_url']}"
             )
@@ -110,8 +124,8 @@ def main() -> int:
         if args.analyze:
             emit_event("analyst", "started", f"Collecting analytics for {cfg.channel_handle}", run_id=args.run_id)
             collect_analytics_snapshot(run_dir=args.run_id, cfg=cfg)
-            sync_studio_state_up()
-            sync_quota_snapshot()
+            report_sync_result("studio state", sync_studio_state_up(), args.run_id)
+            report_sync_result("quota", sync_quota_snapshot(), args.run_id)
             emit_event("analyst", "completed", "Saved analytics_snapshot.json", run_id=args.run_id)
             return 0
 
@@ -124,4 +138,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_studio_task(OUTPUT_DIR, main))

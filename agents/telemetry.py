@@ -12,6 +12,7 @@ from typing import Any
 import requests
 
 from agents.config import AGENT_LOGS_PATH, OUTPUT_DIR, get_supabase_config, utc_now_iso
+from agents.storage import JSON_LOCK, write_json
 
 MAX_LOCAL_LOG_EVENTS = 500
 _supabase_warned = False
@@ -80,12 +81,10 @@ def emit_event(
         event["meta"] = meta
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    events = load_agent_logs(limit=MAX_LOCAL_LOG_EVENTS - 1)
-    events.append(event)
-    AGENT_LOGS_PATH.write_text(
-        json.dumps({"updated_at": event["timestamp"], "events": events}, indent=2),
-        encoding="utf-8",
-    )
+    with JSON_LOCK:
+        events = load_agent_logs(limit=MAX_LOCAL_LOG_EVENTS - 1)
+        events.append(event)
+        write_json(AGENT_LOGS_PATH, {"updated_at": event["timestamp"], "events": events})
 
     _push_supabase_log(event)
     return event
