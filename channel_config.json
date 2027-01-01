@@ -5,6 +5,9 @@
   "channel_id": "UCn2_fCacaM4v8gK5wHChBQQ",
   "niche": "storytelling_and_clips",
   "audience_profile": "universal_all_ages_family_safe",
+  "production_profile": "balanced",
+  "animation_style": "mixed",
+  "primary_language": "hi",
   "content_pillars": [
     { "id": "everyday_twist_fable", "weight": 0.20 },
     { "id": "what_if_scenario", "weight": 0.20 },
@@ -17,8 +20,8 @@
   "auto_publish": false,
   "default_privacy": "private",
   "aspect_ratio": "1080x1920",
-  "min_duration_sec": 90,
-  "max_duration_sec": 180,
+  "min_duration_sec": 55,
+  "max_duration_sec": 60,
   "allow_trading": false,
   "allow_calls": false,
   "allow_calendar": false
