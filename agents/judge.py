@@ -3,7 +3,7 @@
 - Scores: `hook`, `twist_payoff`, `visual_story_clarity`, `caption_readability`,
   `originality_safety`, plus `standalone_clarity`, `arc_progression`,
   `all_ages_appeal`, and `novelty_check`.
-- Enforces Duration (`90-180s`) and Copyright/Monetization Safety gates.
+- Enforces Duration (`55-60s`) and Copyright/Monetization Safety gates.
 - Updates `output/lessons_learned.json` (`winner_dna`, `winning_formats`,
   `retired_hooks`, `mutation_queue`) AND `output/story_arcs.json` (`recap_summary`,
   `open_loops`, episode progression, completing the arc after episode 10).
@@ -37,6 +37,7 @@ from agents.creator import probe_media_duration
 from agents.telemetry import emit_event
 from agents.storage import write_json
 from agents.coordination import run_studio_task
+from src.providers.llm_router import generate_json_text
 
 CARTOON_WEIGHTS = {
     "hook": 0.25,
@@ -296,7 +297,7 @@ def judge_run(run_dir: Path | str | None = None) -> dict[str, Any]:
                 "twist_payoff": take.get("twist_payoff"),
                 "scene_count": take.get("scene_count", len(take.get("scenes", []))),
                 "duration_sec": actual_duration,
-                "duration_ok_90_to_180s": duration_ok,
+                "duration_ok_55_to_60s": duration_ok,
                 "audio_safety": take.get("audio_safety", "copyright_safe_tts"),
                 "media_source": take.get("media_source"),
             }
@@ -357,7 +358,7 @@ Return ONLY valid JSON:
 
     print(f"[judge] Evaluating {len(verified_takes)} takes in {target_dir.name} (v2.2 full gates)...")
     emit_event("judge", "started", f"Scoring {len(verified_takes)} takes with v2.2 saga/safety gates", run_id=target_dir.name)
-    raw_text = gemini_generate_content(prompt, model=model)
+    raw_text = generate_json_text(prompt, gemini_call=gemini_generate_content)
 
     try:
         parsed = JudgeDecision.model_validate(json.loads(strip_json_fences(raw_text)))
@@ -461,7 +462,7 @@ Return ONLY valid JSON:
         "topic_originality": best_score_entry.topic_originality,
         "character_activity": best_score_entry.character_activity,
         "series_consistency": best_score_entry.series_consistency,
-        "window_90s_ok": best_score_entry.duration_ok,
+        "window_60s_ok": best_score_entry.duration_ok,
         "safety_notes": best_score_entry.safety_notes,
         "reason": parsed.reason,
         "lesson_takeaway": parsed.lesson_takeaway,

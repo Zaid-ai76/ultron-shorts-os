@@ -43,6 +43,7 @@ from agents.config import (
     utc_now_iso,
 )
 from agents.telemetry import emit_event
+from src.providers.llm_router import generate_json_text
 
 DEFAULT_PILLARS = [
     ("everyday_twist_fable", 0.20),
@@ -54,6 +55,13 @@ DEFAULT_PILLARS = [
 ]
 
 TOTAL_ARC_EPISODES = 10
+
+
+def _routed_json_text(prompt: str, model: str | None = None) -> str:
+    """Use the shared provider router while preserving Brain's JSON-text contract."""
+    if model:
+        return generate_json_text(prompt, gemini_call=lambda text, **_: gemini_generate_content(text, model=model))
+    return generate_json_text(prompt, gemini_call=gemini_generate_content)
 RESERVED_CHAI_NAMES = {"raju", "vikram", "seth", "chaiwala raju", "smart customer vikram", "shopkeeper seth"}
 
 ALLOWED_AGE_GROUPS = ("kid", "young_adult", "adult", "elder")
@@ -183,16 +191,16 @@ class BrainBrief(BaseModel):
     # Dynamic Cast (v5.0)
     cast_characters: list[dict[str, Any]] = Field(default_factory=list)
     new_guest_character: dict[str, Any] | None = None
-    # v6.0 3-Stage Brain + Series Bible + 90s Episode Blueprint
+    # Upgraded 3-Stage Brain + Series Bible + 60s Episode Blueprint
     seeds_mined: list[str] = Field(default_factory=list)
     stress_scores: dict[str, int] = Field(default_factory=dict)
     series_bible_locked: bool = False
     narrator_voice: dict[str, str] = Field(default_factory=lambda: {"voice": "hi-IN-MadhurNeural", "rate": "+2%", "pitch": "+0Hz"})
     episode_blueprint: list[dict[str, Any]] = Field(default_factory=list)
-    # Length & pacing (v6.0 target 90s: 88-100s, floor 85s, ceiling 105s, 8-10 beats)
-    target_duration_sec: int = 92
-    target_scene_count: int = 9
-    target_word_count: int = 225
+    # Length & pacing (target 55-60s, 6-8 beats)
+    target_duration_sec: int = 58
+    target_scene_count: int = 7
+    target_word_count: int = 150
     preferred_style: str = "proven_format"
     featured_characters: list[str] = Field(default_factory=list)
     avoid_topics: list[str] = Field(default_factory=list)
@@ -389,18 +397,18 @@ def _writer_critic_refinement(initial_prompt: str, model: str, critic_timeout_se
     """Run a Writer -> Critic pass, falling back quickly to the writer draft."""
     try:
         writer_prompt = initial_prompt + "\n\n[INSTRUCTION]: Produce a first creative draft."
-        draft_raw = gemini_generate_content(writer_prompt, model=model)
+        draft_raw = _routed_json_text(writer_prompt, model)
         if not draft_raw or not draft_raw.strip():
-            return gemini_generate_content(initial_prompt, model=model)
+            return _routed_json_text(initial_prompt, model)
 
-        critic_prompt = f"""You are a strict Executive Producer & Creative Critic. Review the draft JSON below against family-safe Indian YouTube Shorts standards (engaging, fast-paced, high retention past 90s, clean formatting).
+        critic_prompt = f"""You are a strict Executive Producer & Creative Critic. Review the draft JSON below against family-safe Indian YouTube Shorts standards (engaging, fast-paced, high retention through 60 seconds, clean formatting).
 If any improvements are needed in engagement, hooks, or clarity, refine it. Return ONLY valid JSON matching the exact requested schema.
 
 DRAFT TO CRITIQUE AND REFINE:
 {draft_raw}"""
         executor = ThreadPoolExecutor(max_workers=1)
         try:
-            future = executor.submit(gemini_generate_content, critic_prompt, model=model)
+            future = executor.submit(_routed_json_text, critic_prompt, model)
             refined_raw = future.result(timeout=critic_timeout_seconds)
         except FuturesTimeoutError:
             print("[brain] Writer-Critic second pass timed out -> using writer draft.")
@@ -420,7 +428,7 @@ DRAFT TO CRITIQUE AND REFINE:
         return draft_raw
     except Exception as exc:
         print(f"[brain] Writer pass fallback ({exc})")
-        return gemini_generate_content(initial_prompt, model=model)
+        return _routed_json_text(initial_prompt, model)
 
 
 def build_dynamic_cast(
@@ -464,7 +472,7 @@ Return ONLY valid JSON:
   ]
 }}"""
         try:
-            raw = gemini_generate_content(prompt, model=get_gemini_model())
+            raw = _routed_json_text(prompt, get_gemini_model())
             parsed = json.loads(strip_json_fences(raw))
             clean_chars: list[dict[str, Any]] = []
             seen_ids: set[str] = set()
@@ -535,7 +543,7 @@ Return ONLY valid JSON:
   "personality": "1 word"
 }}"""
         try:
-            raw = gemini_generate_content(prompt, model=get_gemini_model())
+            raw = _routed_json_text(prompt, get_gemini_model())
             cand = json.loads(strip_json_fences(raw))
             if cand.get("name") and not _is_chai_reserved_name(cand["name"]):
                 norm = _normalize_character(cand, idx=len(existing))
@@ -643,9 +651,9 @@ def build_or_lock_series_bible(
         },
         "master_arc_rules": {
             "total_episodes": TOTAL_ARC_EPISODES,
-            "target_duration_sec": 92,
-            "duration_window_sec": [85, 105],
-            "beats_per_episode": [8, 10],
+            "target_duration_sec": 58,
+            "duration_window_sec": [55, 60],
+            "beats_per_episode": [6, 8],
             "standalone_cold_open_ep2_plus": True,
             "audience_profile": "universal_all_ages_family_safe",
         },
@@ -654,14 +662,14 @@ def build_or_lock_series_bible(
     return save_series_bible(bible)
 
 
-def build_90s_episode_blueprint(
+def build_60s_episode_blueprint(
     pillar: str,
     episode_number: int,
     total_episodes: int = TOTAL_ARC_EPISODES,
-    beat_count: int = 9,
+    beat_count: int = 7,
 ) -> list[dict[str, Any]]:
-    """Stage 3: 8-10 beat blueprint targeting ~90s with weather shifts & animated UI evidence cards."""
-    beat_count = max(8, min(10, beat_count))
+    """Stage 3: 6-8 beat blueprint targeting 55-60 seconds."""
+    beat_count = max(6, min(8, beat_count))
     theme = PILLAR_THEME_LOCKS.get(pillar, PILLAR_THEME_LOCKS["everyday_twist_fable"])
     base_weather = theme["default_weather"]
     ui_cycle = ["callout", "timeline", "meter", "comparison_bar", "map"]
@@ -924,7 +932,7 @@ Mine 10 DISTINCT original seeds (range 8-12) across unused angles (paradoxes, sc
 Return ONLY valid JSON: {{"sparks": ["spark 1", "spark 2", "spark 3", "spark 4", "spark 5"]}}"""
 
     try:
-        raw = gemini_generate_content(prompt, model=get_gemini_model())
+        raw = _routed_json_text(prompt, get_gemini_model())
         parsed = json.loads(strip_json_fences(raw))
         sparks = [str(s).strip() for s in parsed.get("sparks", []) if str(s).strip() and not is_forbidden_motif(str(s))][:12]
         if len(sparks) >= 3:
@@ -1009,7 +1017,7 @@ def _fallback_brief(
     locked_bible = build_or_lock_series_bible(
         arc_id, arc_title, arc_premise, chosen_pillar, cast_chars, lessons.get("retired_hooks", [])
     )
-    blueprint = build_90s_episode_blueprint(chosen_pillar, next_ep, TOTAL_ARC_EPISODES, beat_count=9)
+    blueprint = build_60s_episode_blueprint(chosen_pillar, next_ep, TOTAL_ARC_EPISODES, beat_count=7)
     return BrainBrief(
         topic=topic,
         angle=angle,
@@ -1148,7 +1156,7 @@ Recent topics to AVOID: {json.dumps(recent_topics[:10])}
 Return ONLY valid JSON:
 {{
   "topic": "Short catchy episode title (3-8 words)",
-  "angle": "1 sentence on why first-time & returning viewers watch past 90s",
+  "angle": "1 sentence on why viewers watch the full 60-second Short",
   "trend_angle": "riding_trend or new_trend_format",
   "arc_title": "{active_arc['title'] if active_arc else 'Memorable 10-part series name'}",
   "arc_premise": "{active_arc['premise'] if active_arc else '1-2 sentence series premise'}",
@@ -1156,9 +1164,9 @@ Return ONLY valid JSON:
   "loop_to_resolve": "The specific open loop resolved in this episode",
   "recap_summary": "1-sentence recap of where the saga stands going into this episode",
   "standalone_recap_hook": "{'Punchy 3-second standalone cold-open recap' if next_ep > 1 else ''}",
-  "target_duration_sec": 92,
-  "target_scene_count": 9,
-  "target_word_count": 225,
+  "target_duration_sec": 58,
+  "target_scene_count": 7,
+  "target_word_count": 150,
   "lessons_applied": ["1-2 concrete improvements applied from winner_dna"],
   "take_directives": {{
     "proven_format": "1-sentence brief for Take 1",
@@ -1198,7 +1206,7 @@ Return ONLY valid JSON:
         locked_bible = build_or_lock_series_bible(
             arc_id, arc_title, arc_premise, chosen_pillar, cast_chars, lessons.get("retired_hooks", [])
         )
-        blueprint = build_90s_episode_blueprint(chosen_pillar, next_ep, TOTAL_ARC_EPISODES, beat_count=9)
+        blueprint = build_60s_episode_blueprint(chosen_pillar, next_ep, TOTAL_ARC_EPISODES, beat_count=7)
         brief = BrainBrief(
             topic=str(parsed.get("topic") or arc_title).strip(),
             angle=str(parsed.get("angle") or arc_premise).strip(),
@@ -1225,9 +1233,9 @@ Return ONLY valid JSON:
             cast_characters=cast_chars,
             new_guest_character=guest_char,
             featured_characters=[c["id"] for c in cast_chars],
-            target_duration_sec=max(85, min(105, int(parsed.get("target_duration_sec") or 92))),
-            target_scene_count=max(8, min(10, int(parsed.get("target_scene_count") or 9))),
-            target_word_count=max(190, min(260, int(parsed.get("target_word_count") or 225))),
+            target_duration_sec=max(55, min(60, int(parsed.get("target_duration_sec") or 58))),
+            target_scene_count=max(6, min(8, int(parsed.get("target_scene_count") or 7))),
+            target_word_count=max(140, min(170, int(parsed.get("target_word_count") or 150))),
             avoid_topics=recent_topics[:10],
             avoid_formats=blocked_pillars[:2],
             retired_hooks=lessons.get("retired_hooks", [])[-6:],

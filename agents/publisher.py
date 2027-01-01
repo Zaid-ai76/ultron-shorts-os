@@ -158,6 +158,7 @@ def publish_run(
     run_dir: Path | str | None = None,
     publish_live: bool = False,
     cfg: ChannelConfig | None = None,
+    force_private: bool = False,
 ) -> dict[str, Any]:
     """Upload best_take.mp4 (or promote private -> public), hydrating from Supabase on ephemeral runners."""
     cfg = cfg or load_channel_config()
@@ -173,7 +174,7 @@ def publish_run(
     existing_result = json.loads(result_path.read_text(encoding="utf-8")) if result_path.exists() else None
 
     env_live = os.getenv("PUBLISH_LIVE", "false").strip().lower() in {"1", "true", "yes"}
-    effective_privacy = "public" if (publish_live or env_live) else cfg.default_privacy
+    effective_privacy = "private" if force_private else ("public" if (publish_live or env_live) else cfg.default_privacy)
     if effective_privacy not in {"private", "unlisted", "public"}:
         effective_privacy = "private"
 
@@ -193,6 +194,11 @@ def publish_run(
     if is_already_public:
         print(f"[publisher] Run {run_id} is already published publicly: {existing_result.get('shorts_url')}")
         return existing_result
+
+    if existing_result and existing_result.get("video_id") and not is_promoting_existing:
+        if existing_result.get("privacy_status") == effective_privacy:
+            return existing_result
+        raise RuntimeError(f"Run {run_id} already has a video with a different privacy status. Review before retrying.")
 
     resolved = _build_seo_metadata(target_dir, cfg)
     decision = resolved["decision"]

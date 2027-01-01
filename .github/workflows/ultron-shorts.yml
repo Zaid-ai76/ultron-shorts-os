@@ -16,6 +16,8 @@ on:
           - run-once
           - publish-live
           - analyze
+          - sync-only
+          - restore-run
       topic:
         description: "Optional topic for the Short (leave blank for Scout + Brain auto-pick)"
         required: false
@@ -26,7 +28,7 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 # All modes share studio state. Never cancel an active render or upload.
 concurrency:
@@ -63,6 +65,8 @@ jobs:
           VISUAL_MODE: "animated_story"
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
           YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
@@ -82,8 +86,18 @@ jobs:
             ARGS+=("--run-id" "$INPUT_RUN_ID")
           fi
 
-          echo "Running: python main.py ${ARGS[*]}"
-          python main.py "${ARGS[@]}"
+          echo "Running: python -m src.main_boss ${ARGS[*]}"
+          python -m src.main_boss "${ARGS[@]}"
+
+      - name: Commit upgraded state
+        if: success() && (github.event.inputs.mode == 'dry-run' || github.event.inputs.mode == 'run-once' || github.event.inputs.mode == 'sync-only' || github.event.inputs.mode == 'restore-run' || github.event_name == 'schedule')
+        run: |
+          git config user.name "ultron-shorts-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add state.json
+          git diff --cached --quiet || git commit -m "chore: update Ultron Shorts state"
+          git pull --rebase origin "${GITHUB_REF_NAME:-main}"
+          git push origin "${GITHUB_REF_NAME:-main}"
 
       - name: Upload generated Shorts run artifacts & logs
         if: always()

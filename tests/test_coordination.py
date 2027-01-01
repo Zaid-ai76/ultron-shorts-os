@@ -11,6 +11,15 @@ from agents import supabase_sync as sync
 
 
 class CoordinationTests(unittest.TestCase):
+    def test_reconciliation_classification(self):
+        action = sync.studio_reconciliation_action
+        self.assertEqual(action("a", "a", None), "match")
+        self.assertEqual(action(None, "b", None), "pull")
+        self.assertEqual(action("a", "b", "a"), "pull")
+        self.assertEqual(action("a", "b", "b"), "keep_local")
+        self.assertEqual(action("a", "b", None), "conflict")
+        self.assertEqual(action("a", "b", "c"), "conflict")
+
     @patch("agents.supabase_sync.get_supabase_config", return_value=("https://example.invalid", "test"))
     @patch("agents.supabase_sync.requests.get")
     def test_divergent_local_and_cloud_edits_are_not_overwritten(self, get, _config):

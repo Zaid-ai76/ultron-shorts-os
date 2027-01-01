@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import time
 from datetime import datetime, timezone
@@ -29,6 +30,7 @@ STORY_ARCS_PATH = OUTPUT_DIR / "story_arcs.json"
 SERIES_BIBLE_PATH = OUTPUT_DIR / "series_bible.json"
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_PROVIDER_TIMEOUT_SECONDS = 45
 DEFAULT_CHANNEL_ID = "UCn2_fCacaM4v8gK5wHChBQQ"
 DAILY_YOUTUBE_QUOTA_LIMIT = 10_000
 
@@ -76,16 +78,30 @@ class ChannelConfig(BaseModel):
     channel_id: str
     niche: str = "storytelling_and_clips"
     audience_profile: str = "universal_all_ages_family_safe"
+    production_profile: str = "balanced"
+    animation_style: str = "mixed"
+    primary_language: str = "hi"
+    max_estimated_cost_per_run_usd: float = Field(default=0.0, ge=0)
     content_pillars: list[ContentPillar] = Field(default_factory=list)
     takes_per_short: int = Field(default=3, ge=1, le=3)
     auto_publish: bool = False
     default_privacy: str = "private"
     aspect_ratio: str = "1080x1920"
-    min_duration_sec: int = Field(default=90, ge=10, le=180)
-    max_duration_sec: int = Field(default=180, ge=30, le=180)
+    min_duration_sec: int = Field(default=55, ge=10, le=60)
+    max_duration_sec: int = Field(default=60, ge=30, le=60)
     allow_trading: bool = False
     allow_calls: bool = False
     allow_calendar: bool = False
+
+    @model_validator(mode="after")
+    def validate_production_profile(self) -> ChannelConfig:
+        if self.production_profile.lower() not in {"fast", "balanced", "high_quality"}:
+            raise ValueError("production_profile must be fast, balanced, or high_quality")
+        if self.animation_style.lower() not in {"mixed", "2d", "cinematic_cartoon", "motion_graphics"}:
+            raise ValueError("animation_style must be mixed, 2d, cinematic_cartoon, or motion_graphics")
+        if self.primary_language.lower() not in {"hi", "hindi", "hinglish"}:
+            raise ValueError("primary_language must be hi, hindi, or hinglish")
+        return self
 
     @model_validator(mode="after")
     def validate_duration_window(self) -> ChannelConfig:
@@ -110,6 +126,17 @@ def load_channel_config(path: Path = CONFIG_PATH) -> ChannelConfig:
             f"Missing channel config at {path}. Expected channel_config.json in repo root."
         )
     raw = json.loads(path.read_text(encoding="utf-8"))
+    # Deployment environments may override profile settings without editing
+    # the repository config; secrets are never read into this model.
+    for key, env_name in (
+        ("production_profile", "PRODUCTION_PROFILE"),
+        ("animation_style", "ANIMATION_STYLE"),
+        ("primary_language", "PRIMARY_LANGUAGE"),
+    ):
+        if os.getenv(env_name, "").strip():
+            raw[key] = os.getenv(env_name).strip()
+    if os.getenv("MAX_ESTIMATED_COST_PER_RUN_USD", "").strip():
+        raw["max_estimated_cost_per_run_usd"] = float(os.getenv("MAX_ESTIMATED_COST_PER_RUN_USD"))
     cfg = ChannelConfig.model_validate(raw)
     if cfg.mode != "youtube_shorts_only":
         raise ValueError(f"Unsupported mode '{cfg.mode}'. Only 'youtube_shorts_only' is allowed.")
@@ -144,6 +171,35 @@ def require_env(name: str, hint: str = "") -> str:
     return value
 
 
+def get_provider_timeout_seconds() -> float:
+    """Return the shared provider timeout without allowing an unsafe value."""
+    raw = os.getenv("PROVIDER_TIMEOUT_SECONDS", str(DEFAULT_PROVIDER_TIMEOUT_SECONDS)).strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        value = float(DEFAULT_PROVIDER_TIMEOUT_SECONDS)
+    return min(max(value, 5.0), 120.0)
+
+
+def get_tts_voice() -> str:
+    return os.getenv("TTS_VOICE", "en-US-AriaNeural").strip() or "en-US-AriaNeural"
+
+
+def redact_secrets(message: object) -> str:
+    """Remove configured credential values from diagnostic text."""
+    text = str(message)
+    secret_names = (
+        "GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY",
+        "FREELLMAPI_API_KEY", "YOUTUBE_CLIENT_SECRET", "YOUTUBE_REFRESH_TOKEN",
+        "SUPABASE_SERVICE_ROLE_KEY", "GITHUB_TOKEN", "DASHBOARD_API_TOKEN",
+    )
+    for name in secret_names:
+        value = os.getenv(name, "").strip()
+        if value:
+            text = text.replace(value, "[REDACTED]")
+    return re.sub(r"(?i)(bearer\s+)[^\s,;]+", r"\1[REDACTED]", text)
+
+
 def get_gemini_client() -> Any:
     """Create a Google GenAI client using GEMINI_API_KEY."""
     api_key = require_env(
@@ -152,7 +208,13 @@ def get_gemini_client() -> Any:
     )
     from google import genai
 
-    return genai.Client(api_key=api_key)
+    timeout_ms = int(get_provider_timeout_seconds() * 1000)
+    try:
+        return genai.Client(api_key=api_key, http_options={"timeout": timeout_ms})
+    except TypeError:
+        # Keep compatibility with older google-genai versions while retaining
+        # the bounded timeout on versions that support http_options.
+        return genai.Client(api_key=api_key)
 
 
 def get_gemini_model() -> str:
@@ -185,7 +247,7 @@ def call_with_retry(
             if attempt >= max_attempts or not should_retry:
                 raise
             delay = round(base_delay * (2 ** (attempt - 1)), 2)
-            print(f"[retry] {label} failed (attempt {attempt}/{max_attempts}): {exc} -> retrying in {delay}s")
+            print(f"[retry] {label} failed (attempt {attempt}/{max_attempts}): {redact_secrets(exc)} -> retrying in {delay}s")
             time.sleep(delay)
     raise last_exc if last_exc else RuntimeError(f"{label} failed without exception")
 

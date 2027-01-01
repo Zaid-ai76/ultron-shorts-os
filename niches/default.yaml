@@ -1,0 +1,14 @@
+{
+  "name": "storytelling_and_clips",
+  "sources": ["google_trends_rss", "youtube_rss"],
+  "banned_words": [],
+  "hook_weights": {"curiosity": 0.35, "emotion": 0.30, "surprise": 0.20, "clarity": 0.15},
+  "voice_profile": {"provider": "edge-tts", "voice": "hi-IN-MadhurNeural", "speed": 1.0, "language": "hi"},
+  "font_profile": {"name": "DejaVuSans-Bold", "size": 58},
+  "visual_style": "mixed",
+  "production_profile": "balanced",
+  "primary_language": "hi",
+  "duration_min": 55,
+  "duration_max": 60
+}
+

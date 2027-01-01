@@ -51,6 +51,19 @@ from agents.config import (
 from agents.telemetry import emit_event
 from agents.storage import write_json
 from agents.coordination import run_studio_task
+from src.script.hook_linter import lint_script
+from src.providers.llm_router import generate_json_text
+from src.production.render_engine import get_production_profile
+from src.production.visual_planner import plan_visuals
+from src.quality.character_qa import check_character_consistency
+from src.quality.visual_qa import check_scene_outputs
+from src.production.scene_checkpoint import (
+    can_reuse_scene,
+    mark_scene,
+    prepare_checkpoint,
+    scene_entry,
+    scene_fingerprint,
+)
 
 ANIM_FPS = 12
 OUT_FPS = 24
@@ -85,6 +98,12 @@ class SceneBeat(BaseModel):
     highlight_word: str = ""
     is_punchline: bool = False
     is_guest_entrance: bool = False
+    duration_seconds: float | None = None
+    environment: str = ""
+    emotional_tone: str = ""
+    animation_style: str = ""
+    sound_effects: list[str] = Field(default_factory=list)
+    transition: str = "match_cut"
 
 
 class TakeScript(BaseModel):
@@ -245,7 +264,7 @@ def _pick_story_package(
             f"- Recap: {recap}\n"
             + (f"- Open loop to resolve: {loop_to_resolve}\n" if loop_to_resolve else "")
             + (
-                f"- STANDALONE COLD-OPEN RULE (Ep 2..10): Start Scene 1 with a 3-second recap hook (hint: '{recap_hook}').\n"
+            f"- STANDALONE COLD-OPEN RULE (Ep 2..10): Start Scene 1 with a 3-second recap hook (hint: '{recap_hook}').\n"
                 if 1 < ep_num < total_eps
                 else ""
             )
@@ -276,7 +295,9 @@ CAST CHARACTERS (use ONLY these `character_id` values):
 
 STRICT LENGTH & STRUCTURE:
 - Target duration: approximately {target_seconds} seconds (strictly >= {cfg.min_duration_sec}s, <= {cfg.max_duration_sec}s).
-- Aim for {target_scenes} scenes and approximately {target_words} spoken words per take.
+    - Aim for {target_scenes} scenes and approximately {target_words} spoken words per take.
+    - HARD WORD COUNT: keep the complete spoken narration between 140 and 150 words (never over 150).
+    - Include a clear turn/payoff using one of these exact words: "but", "until", "then", or "finally".
 - Keep `voiceover` strictly in clean Latin-script Hinglish/English (no Devanagari, no emojis, no markdown, no stage directions).
 - Allowed expressions: `happy`, `surprised`, `angry`, `thinking`, `smug`, `sad`.
 - Allowed `camera_motion`: `zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `punch_zoom`.
@@ -287,7 +308,7 @@ Generate {cfg.takes_per_short} DISTINCT takes:
 Return ONLY valid JSON:
 {{
   "topic": "{resolved_topic}",
-  "angle": "1 sentence on why viewers stay past 90s",
+  "angle": "1 sentence on why viewers watch the full 60-second Short",
   "takes": [
     {{
       "take_number": 1,
@@ -305,9 +326,15 @@ Return ONLY valid JSON:
           "character_id": "{cast_characters[0]['id']}",
           "character_name": "{cast_characters[0]['name']}",
           "expression": "surprised",
-          "voiceover": "Hinglish spoken line for this scene (18-26 words)",
+          "voiceover": "Hinglish spoken line for this scene (16-21 words)",
           "visual_prompt": "Brief visual action description",
           "camera_motion": "zoom_in",
+          "duration_seconds": 8,
+          "environment": "Specific place and atmosphere",
+          "emotional_tone": "curious",
+          "animation_style": "2d",
+          "sound_effects": ["soft_whoosh"],
+          "transition": "match_cut",
           "is_punchline": false,
           "is_guest_entrance": false
         }}
@@ -316,7 +343,7 @@ Return ONLY valid JSON:
   ]
 }}"""
 
-    raw_text = gemini_generate_content(prompt, model=model)
+    raw_text = generate_json_text(prompt, gemini_call=gemini_generate_content)
     try:
         pkg = CreativePackage.model_validate(json.loads(strip_json_fences(raw_text)))
     except Exception as exc:
@@ -406,22 +433,9 @@ async def _edge_tts_one(
     out_mp3: Path,
     max_attempts: int = 3,
 ) -> str:
-    import edge_tts
+    from src.providers.tts_router import edge_tts_once
 
-    cleaned = clean_tts_text(text) or "Kahani aage badhti hai."
-    last_err: Exception | None = None
-    for attempt in range(1, max_attempts + 1):
-        try:
-            comm = edge_tts.Communicate(text=cleaned, voice=voice, rate=rate, pitch=pitch)
-            await comm.save(str(out_mp3))
-            if out_mp3.exists() and out_mp3.stat().st_size > 800:
-                return f"edge-tts:{voice} (rate={rate}, pitch={pitch})"
-            raise RuntimeError("edge-tts output empty or tiny")
-        except Exception as exc:
-            last_err = exc
-            if attempt < max_attempts:
-                await asyncio.sleep(0.8 * (2 ** (attempt - 1)))
-    raise RuntimeError(f"edge-tts failed after {max_attempts} tries: {last_err}")
+    return await edge_tts_once(text, voice, rate, pitch, out_mp3, max_attempts=max_attempts)
 
 
 def _pyttsx3_fallback(text: str, out_mp3: Path, ffmpeg_path: str) -> str:
@@ -494,7 +508,28 @@ def synthesize_scenes_parallel(
         (beat, cast_map.get(beat.character_id, default_char), out_dir / f"_vo_{take_number}_{beat.scene_number}.mp3")
         for beat in scenes
     ]
-    results = asyncio.run(_synthesize_scenes_parallel_async(tasks_spec, ffmpeg_path, locked_narrator=locked_narrator))
+    reusable: list[dict[str, Any]] = []
+    pending: list[tuple[SceneBeat, dict[str, Any], Path]] = []
+    for beat, char, path in tasks_spec:
+        checkpoint_entry = scene_entry(out_dir, take_number, beat.scene_number)
+        fingerprint_matches = checkpoint_entry.get("fingerprint") == scene_fingerprint(beat.model_dump(), char)
+        if path.exists() and path.stat().st_size > 0 and fingerprint_matches and checkpoint_entry.get("status") in {"voice_approved", "approved"}:
+            reusable.append({
+                "scene_number": beat.scene_number,
+                "character_id": char["id"],
+                "character_name": char["name"],
+                "engine": "checkpoint:existing",
+                "voice": _resolve_character_voice(char, locked_narrator=locked_narrator)["voice"],
+                "rate": _resolve_character_voice(char, locked_narrator=locked_narrator)["rate"],
+                "pitch": _resolve_character_voice(char, locked_narrator=locked_narrator)["pitch"],
+                "duration_sec": round(max(0.4, probe_media_duration(path)), 3),
+                "mp3_path": path,
+            })
+        else:
+            pending.append((beat, char, path))
+    generated = asyncio.run(_synthesize_scenes_parallel_async(pending, ffmpeg_path, locked_narrator=locked_narrator)) if pending else []
+    results = reusable + generated
+    results.sort(key=lambda item: item["scene_number"])
     for r in results:
         print(f"[tts] Scene {r['scene_number']:>2} | {r['character_name']:<16} -> {r['engine']} ({r['duration_sec']:.2f}s)")
     return results
@@ -1302,7 +1337,7 @@ def create_shorts_run(
     cfg: ChannelConfig | None = None,
     brief: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Generate 3 distinct 95-125s procedurally animated movie Shorts takes in parallel."""
+    """Generate 3 distinct 55-60s procedurally animated movie Shorts takes in parallel."""
     t_start = time.perf_counter()
     cfg = cfg or load_channel_config()
     ffmpeg_path = require_ffmpeg()
@@ -1336,16 +1371,49 @@ def create_shorts_run(
     run_dir = OUTPUT_DIR / actual_run_id
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    max_workers = min(4, os.cpu_count() or 2)
+    render_profile = get_production_profile(getattr(cfg, "production_profile", "balanced"))
+    max_workers = min(int(render_profile["max_workers"]), os.cpu_count() or 2)
     takes_meta: list[dict[str, Any]] = []
 
     for take in pkg.takes:
         take_num = take.take_number
+        lint = lint_script(
+            f"{take.hook} {take.narration} {take.twist_payoff}",
+            minimum_seconds=cfg.min_duration_sec,
+            maximum_seconds=cfg.max_duration_sec,
+        )
+        if not lint["passed"]:
+            raise ValueError(f"Take {take_num} failed hook/duration lint: {', '.join(lint['issues'])}")
+        character_check = check_character_consistency(
+            [scene.model_dump() for scene in take.scenes], cast_characters
+        )
+        if not character_check["passed"]:
+            raise ValueError(f"Take {take_num} failed character consistency: {', '.join(character_check['issues'])}")
+        visual_plan = plan_visuals(
+            [scene.model_dump() for scene in take.scenes],
+            pillar=format_mode,
+            animation_style=getattr(cfg, "animation_style", "mixed"),
+            production_profile=getattr(cfg, "production_profile", "balanced"),
+        )
+        prepare_checkpoint(
+            run_dir,
+            take_num,
+            [scene.model_dump() for scene in take.scenes],
+            cast_map,
+            retry_limit=2,
+        )
         print(f"[creator] Parallel TTS for take_{take_num}.mp4 ({len(take.scenes)} scenes)...")
-        vo_results = synthesize_scenes_parallel(take.scenes, cast_map, run_dir, take_num, ffmpeg_path, locked_narrator=locked_narrator)
+        try:
+            vo_results = synthesize_scenes_parallel(take.scenes, cast_map, run_dir, take_num, ffmpeg_path, locked_narrator=locked_narrator)
+        except Exception as exc:
+            for scene in take.scenes:
+                mark_scene(run_dir, take_num, scene.scene_number, "failed", error=f"voice: {exc}")
+            raise
+        for scene, voice in zip(take.scenes, vo_results):
+            mark_scene(run_dir, take_num, scene.scene_number, "voice_approved", artifacts={"audio": str(voice["mp3_path"])})
         audio_total = sum(float(r["duration_sec"]) for r in vo_results)
 
-        # v6.0 90s target window: pad scene durations (matching per-scene silence WAVs added below!)
+        # Upgraded 55-60s target window: pad scene durations (matching per-scene silence WAVs added below!)
         if audio_total < cfg.min_duration_sec:
             target_total_duration = min(cfg.max_duration_sec, cfg.min_duration_sec + 2)
             print(f"[creator] Padding {audio_total:.1f}s of audio to {target_total_duration:.0f}s.")
@@ -1359,6 +1427,16 @@ def create_shorts_run(
         default_char = cast_characters[0]
         scene_outputs: dict[int, dict[str, Any]] = {}
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for i, beat in enumerate(take.scenes):
+                scene_path = run_dir / f"_sc_{take_num}_{beat.scene_number}.mp4"
+                if not can_reuse_scene(
+                    run_dir,
+                    take_num,
+                    beat.scene_number,
+                    scene_fingerprint(beat.model_dump(), cast_map.get(beat.character_id, default_char)),
+                    [scene_path, vo_results[i]["mp3_path"]],
+                ):
+                    mark_scene(run_dir, take_num, beat.scene_number, "rendering")
             futs = {
                 pool.submit(
                     _render_scene_movie_clip,
@@ -1380,10 +1458,43 @@ def create_shorts_run(
                     cfg.channel_name,
                 ): beat.scene_number
                 for i, beat in enumerate(take.scenes)
+                if not can_reuse_scene(
+                    run_dir,
+                    take_num,
+                    beat.scene_number,
+                    scene_fingerprint(beat.model_dump(), cast_map.get(beat.character_id, default_char)),
+                    [run_dir / f"_sc_{take_num}_{beat.scene_number}.mp4", vo_results[i]["mp3_path"]],
+                )
             }
+            for i, beat in enumerate(take.scenes):
+                scene_path = run_dir / f"_sc_{take_num}_{beat.scene_number}.mp4"
+                if can_reuse_scene(
+                    run_dir,
+                    take_num,
+                    beat.scene_number,
+                    scene_fingerprint(beat.model_dump(), cast_map.get(beat.character_id, default_char)),
+                    [scene_path, vo_results[i]["mp3_path"]],
+                ):
+                    scene_outputs[beat.scene_number] = {
+                        "scene_number": beat.scene_number,
+                        "mp4_path": scene_path,
+                        "duration_sec": probe_media_duration(scene_path),
+                    }
             for fut in as_completed(futs):
-                res = fut.result()
+                beat = next(item for item in take.scenes if item.scene_number == futs[fut])
+                try:
+                    res = fut.result()
+                except Exception as exc:
+                    mark_scene(run_dir, take_num, beat.scene_number, "failed", error=str(exc))
+                    raise
                 scene_outputs[res["scene_number"]] = res
+                mark_scene(
+                    run_dir,
+                    take_num,
+                    beat.scene_number,
+                    "approved",
+                    artifacts={"video": str(res["mp4_path"]), "audio": str(vo_results[beat.scene_number - 1]["mp3_path"])},
+                )
 
         ordered_mp4s: list[Path] = []
         ordered_mp3s: list[Path] = []
@@ -1401,10 +1512,15 @@ def create_shorts_run(
             rendered_total_dur += sc_dur
 
         total_duration = rendered_total_dur
+        scene_qa = check_scene_outputs([scene_outputs[beat.scene_number]["mp4_path"] for beat in take.scenes])
+        if not scene_qa["passed"]:
+            raise ValueError(f"Take {take_num} failed scene QA: {', '.join(scene_qa['issues'])}")
         out_mp4 = run_dir / f"take_{take_num}.mp4"
         _assemble_take_mp4(ffmpeg_path, run_dir, ordered_mp4s, ordered_wavs, out_mp4, total_duration, take_num)
 
-        for p in [*ordered_mp4s, *ordered_mp3s, *ordered_wavs]:
+        # Keep scene MP4/MP3 artifacts for checkpoint resume. Temporary pad WAVs
+        # are safe to remove because they are deterministically rebuilt.
+        for p in ordered_wavs:
             p.unlink(missing_ok=True)
 
         takes_meta.append(
@@ -1429,6 +1545,10 @@ def create_shorts_run(
                 "audio_safety": "copyright_safe_neural_tts_and_synthesized_ambience",
                 "media_source": f"procedural_movie_v6:{format_mode}",
                 "visual_mode": visual_mode,
+                "production_profile": render_profile,
+                "visual_plan": visual_plan,
+                "character_qa": character_check,
+                "scene_qa": scene_qa,
                 "file_size_bytes": out_mp4.stat().st_size,
             }
         )
@@ -1442,6 +1562,7 @@ def create_shorts_run(
         "channel_id": cfg.channel_id,
         "aspect_ratio": cfg.aspect_ratio,
         "visual_mode": visual_mode,
+        "production_profile": render_profile,
         "format_mode": format_mode,
         "content_pillar": format_mode,
         "pillar": format_mode,
